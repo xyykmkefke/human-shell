@@ -380,6 +380,128 @@ impl MemoryArbiter {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 命令面板（Command Palette）：模糊检索活跃与冷驱逐会话（总书 2.3）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteState {
+    Active,
+    ColdEvicted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteEntry {
+    pub session_id: String,
+    pub title: String,
+    pub url: String,
+    pub state: PaletteState,
+}
+
+/// 模糊匹配：大小写不敏感子序列；连续命中加分，起始位置越靠前分越高。
+fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let mut qi = 0usize;
+    let mut score = 0i32;
+    let mut last_match: Option<usize> = None;
+    let mut first_match: Option<usize> = None;
+    for (ti, ch) in t.iter().enumerate() {
+        if qi < q.len() && *ch == q[qi] {
+            if first_match.is_none() {
+                first_match = Some(ti);
+            }
+            if last_match == Some(ti.wrapping_sub(1)) {
+                score += 2;
+            } else {
+                score += 1;
+            }
+            last_match = Some(ti);
+            qi += 1;
+            if qi == q.len() {
+                break;
+            }
+        }
+    }
+    if qi < q.len() {
+        return None;
+    }
+    let start = first_match.unwrap_or(0) as i32;
+    Some(score * 10 - start)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CommandPalette {
+    entries: Vec<PaletteEntry>,
+    query: String,
+    selected: usize,
+}
+
+impl CommandPalette {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, session_id: &str, title: &str, url: &str, state: PaletteState) {
+        self.entries.push(PaletteEntry {
+            session_id: session_id.to_string(),
+            title: title.to_string(),
+            url: url.to_string(),
+            state,
+        });
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        self.query = query.to_string();
+        self.selected = 0;
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// 模糊检索活跃与冷驱逐会话（标题 / URL / session_id），按匹配分数降序稳定排序。
+    pub fn results(&self) -> Vec<&PaletteEntry> {
+        let mut scored: Vec<(i32, usize, &PaletteEntry)> = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            let best = [
+                fuzzy_score(&self.query, &e.title),
+                fuzzy_score(&self.query, &e.url),
+                fuzzy_score(&self.query, &e.session_id),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            if let Some(s) = best {
+                scored.push((s, i, e));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, e)| e).collect()
+    }
+
+    pub fn next(&mut self) {
+        let n = self.results().len();
+        if n > 0 {
+            self.selected = (self.selected + 1) % n;
+        }
+    }
+
+    pub fn prev(&mut self) {
+        let n = self.results().len();
+        if n > 0 {
+            self.selected = (self.selected + n - 1) % n;
+        }
+    }
+
+    pub fn selected(&self) -> Option<&PaletteEntry> {
+        self.results().into_iter().nth(self.selected)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +658,47 @@ mod tests {
         // 归档记录 < 1KB
         let bytes = serde_json::to_vec(&rec).unwrap();
         assert!(bytes.len() < 1024, "record is {} bytes", bytes.len());
+    }
+
+    #[test]
+    fn command_palette_fuzzy_search_active_and_evicted() {
+        let mut p = CommandPalette::new();
+        p.add("s1", "Servo 渲染管线文档", "https://docs.rs/servo", PaletteState::Active);
+        p.add("s2", "银行账户", "https://bank.example/account", PaletteState::ColdEvicted);
+        p.add("s3", "Servo 博客", "https://servo.org/blog", PaletteState::Active);
+
+        // 空查询：全部会话
+        assert_eq!(p.results().len(), 3);
+        assert_eq!(p.selected().unwrap().session_id, "s1");
+
+        // 大小写不敏感 + 只命中 Servo 相关
+        p.set_query("SERVO");
+        let ids: Vec<&str> = p.results().iter().map(|e| e.session_id.as_str()).collect();
+        assert_eq!(ids, vec!["s1", "s3"]);
+
+        // 模糊子序列（srv → Servo）
+        p.set_query("srv");
+        let ids: Vec<&str> = p.results().iter().map(|e| e.session_id.as_str()).collect();
+        assert_eq!(ids, vec!["s1", "s3"]);
+
+        // 冷驱逐会话也能被检索到
+        p.set_query("银行");
+        assert_eq!(p.results().len(), 1);
+        assert_eq!(p.selected().unwrap().state, PaletteState::ColdEvicted);
+
+        // 无命中
+        p.set_query("zzz");
+        assert!(p.results().is_empty());
+        assert!(p.selected().is_none());
+
+        // next / prev 循环回绕
+        p.set_query("servo");
+        assert_eq!(p.selected().unwrap().session_id, "s1");
+        p.next();
+        assert_eq!(p.selected().unwrap().session_id, "s3");
+        p.next();
+        assert_eq!(p.selected().unwrap().session_id, "s1");
+        p.prev();
+        assert_eq!(p.selected().unwrap().session_id, "s3");
     }
 }

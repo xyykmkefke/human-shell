@@ -19,7 +19,7 @@
 | S6 | 逐 `WebView` 帧调度器（分级刷新率） | 聚焦窗格 60fps、可见非聚焦 20fps、隐藏窗格不渲染；切换焦点后节拍随之变化 | ☑ 通过（`shell-app`：`frame_scheduler_tiered_refresh`） |
 | S7 | OS Keychain 来源绑定填充 | 仅当聚焦帧精确 `ImmutableOrigin`（scheme + host + 非默认端口）与凭据绑定来源一致时返回凭据；换端口/换 scheme/子域拒绝 | ☑ 通过（`shell-app`：`keychain_origin_binding`） |
 | S8 | 平台/输入法测试矩阵（macOS 原生拼音、Linux `fcitx5`/`ibus` 三段式坐标零偏移） | 在 macOS 与 Linux 桌面 + 真实输入法下实跑零偏移 | ☐ 待对应平台（本机为 Windows，无法运行 macOS 拼音 / Linux `fcitx5`/`ibus`） |
-| S9 | winit/servo 壳层接线（`shell-app` 事件循环、`shell-compositor` GPU Fence 合成、`shell-hud`） | 真实窗口 + 4 窗格合成 + 覆盖层渲染 | ☑ 通过（本机可验证部分）（`tools/shell-servo-smoke`：winit 0.30 事件循环 + `shell-compositor` 合成面/GPU Fence + 真实 Servo `RenderingContext` 直接接线（`HeadlessTileContext`：surfman Generic + `RenderingContext`），WSL2 Xvfb 实跑 `frames=9700 fences_ok=9700 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=477474`、`title="Shell Servo S9" load_status="Complete"`、`app_exit=0`；真实 GPU 合成与 4 窗格覆盖层渲染未验证） |
+| S9 | winit/servo 壳层接线（`shell-app` 事件循环、`shell-compositor` GPU Fence 合成、`shell-hud`） | 真实窗口 + 4 窗格合成 + 覆盖层渲染 | ☑ 通过（本机可验证部分）（`tools/shell-servo-smoke`：winit 0.30 事件循环 + `shell-compositor` 合成面/GPU Fence + 真实 Servo `RenderingContext` 直接接线（`HeadlessTileContext`：surfman Generic + `RenderingContext`），WSL2 Xvfb 实跑 `frames=9700 fences_ok=9700 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=477474`、`title="Shell Servo S9" load_status="Complete"`、`app_exit=0`；Windows 原生（surfman WGL）实跑 `frames=7300 fences_ok=7301 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=478239`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`；真实 GPU 合成（`shell-compositor` 持有真实 surfman 面）与 4 窗格覆盖层渲染未验证） |
 
 **结论**：◑ 进行中（S1–S7、S9 本机可验证部分通过；S8 待对应平台）　☐ 通过　☐ 不通过
 
@@ -54,4 +54,15 @@ export DISPLAY=:97; unset WAYLAND_DISPLAY
 APP_EXIT=0
 ```
 
-**说明**：本机为 Windows，S8 的真实 macOS 原生拼音与 Linux `fcitx5`/`ibus` 输入法矩阵无法在本机验证。S9 的 `tools/shell-servo-smoke` 为独立 workspace（不影响主 workspace 的 24 个测试），在壳层进程内直接创建 `servo::Servo` / `WebView`（`multiprocess=false`、`hard_fail=false`），用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()` 并 `present` 到 `shell-compositor` 合成面、`wait_fence` 完成 GPU Fence；每 20 帧 `read_to_image` 回读像素统计（前 3 次回读在页面加载前为 `red=0`，最终汇总取最后一次回读 `red=477474`），5 秒后打印汇总并正常退出（`APP_EXIT=0`，无 panic/segfault）。本机为 WSL2 Xvfb + llvmpipe 软件 GL，真实 GPU 合成与 4 窗格覆盖层渲染未验证。
+**说明**：本机为 Windows，S8 的真实 macOS 原生拼音与 Linux `fcitx5`/`ibus` 输入法矩阵无法在本机验证。S9 的 `tools/shell-servo-smoke` 为独立 workspace（不影响主 workspace 的 24 个测试），在壳层进程内直接创建 `servo::Servo` / `WebView`（`multiprocess=false`、`hard_fail=false`），用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()` 并 `present` 到 `shell-compositor` 合成面、`wait_fence` 完成 GPU Fence；每 20 帧 `read_to_image` 回读像素统计（前 3 次回读在页面加载前为 `red=0`，最终汇总取最后一次回读 `red=477474`），5 秒后打印汇总并正常退出（`APP_EXIT=0`，无 panic/segfault）。**Windows 原生（surfman WGL，2026-12-28）**
+
+```text
+[shell-servo-smoke] window created id=WindowId(8851418)
+[shell-servo-smoke] readback pixels=480000 non_blank=480000 red=0
+[shell-servo-smoke] readback pixels=480000 non_blank=480000 red=0
+[shell-servo-smoke] readback pixels=480000 non_blank=480000 red=0
+[shell-servo-smoke] frames=7300 fences_ok=7301 panes=2 active_surfaces=1 pixels=480000 non_blank=480000 red=478239 title="Shell Servo S9" load_status="Complete"
+APP_EXIT=0
+```
+
+**说明**：WSL2 Xvfb 为 llvmpipe 软件 GL，Windows 原生走 surfman WGL（真实 GPU 驱动路径），两端均回读到红色页面像素并干净退出（`APP_EXIT=0`）；真实 GPU 合成（`shell-compositor` 持有真实 surfman 面）与 4 窗格覆盖层渲染未验证。

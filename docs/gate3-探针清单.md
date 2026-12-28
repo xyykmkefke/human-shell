@@ -3,7 +3,7 @@
 > 对应：总书 **第五部分 Gate 3** 第 1 项（`human-shell` 可独立验证部分）、**2.4 租约感知 `Cold-Evicted` 内存仲裁与背压**、**2.3 紧急接管浮窗 / 一键派生协同**
 > 前置：Gate 2 第 1 项平台无关核心已落盘（`7619958`）
 > 规则：只写证伪；每条判据 0/1 机器可判。
-> 状态：☑ **通过（本机可验证部分）**（2026-12-28，D1–D14）；D4 的 Handoff Dock 浮窗为真实 winit 窗口并用 surfman widget surface + GL 自绘内容（WSL2 Xvfb 与 Windows 原生均回读校验通过），真实 GPU 合成未验证；S9 直接 `RenderingContext` 接线已由 `tools/shell-servo-smoke` 在 WSL2 Xvfb 实跑通过　☐ 不通过
+> 状态：☑ **通过（本机可验证部分）**（2026-12-28，D1–D14）；D4 的 Handoff Dock 浮窗为真实 winit 窗口并用 surfman widget surface + GL 自绘内容（WSL2 Xvfb 与 Windows 原生均回读校验通过），真实 GPU 合成未验证；S9 直接 `RenderingContext` 接线已由 `tools/shell-servo-smoke` 在 WSL2 Xvfb 与 Windows 原生（WGL）实跑通过　☐ 不通过
 
 ---
 
@@ -147,6 +147,11 @@ app_exit=0
 [shell-servo-smoke] readback pixels=480000 non_blank=480000 red=0
 [shell-servo-smoke] frames=9700 fences_ok=9700 panes=2 active_surfaces=1 pixels=480000 non_blank=480000 red=477474 title="Shell Servo S9" load_status="Complete"
 APP_EXIT=0
+
+# Windows 原生（surfman WGL）
+[shell-servo-smoke] window created id=WindowId(8851418)
+[shell-servo-smoke] frames=7300 fences_ok=7301 panes=2 active_surfaces=1 pixels=480000 non_blank=480000 red=478239 title="Shell Servo S9" load_status="Complete"
+APP_EXIT=0
 ```
 
 **Handoff Dock 自绘内容（surfman widget surface + GL，WSL2 Xvfb :97 与 Windows 原生，2026-12-28）**
@@ -167,4 +172,4 @@ APP_EXIT=0
 APP_EXIT=0
 ```
 
-**说明**：本机为 Windows，D4 的 Handoff Dock 浮窗为真实 winit 窗口（创建/映射/关闭），并用 surfman widget surface + GL 自绘内容（清屏 + 顶部/左侧高亮条，`gl.read_pixels` 回读校验：WSL2 Xvfb `highlight_pixels=4920 total_pixels=43200`、Windows 原生 `highlight_pixels=7440 total_pixels=97200`，`APP_EXIT=0`）；真实 GPU 合成未验证。`tools/winit-smoke` 与 `tools/shell-servo-smoke` 均为独立 workspace，不影响主 workspace 的 24 个测试。`tools/shell-servo-smoke` 在壳层进程内直接创建真实 Servo `WebView` 并用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()`，`present` 到 `shell-compositor` 合成面并 `wait_fence` 完成 GPU Fence，回读红色页面像素 `red=477474`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`（无 panic/segfault）。
+**说明**：本机为 Windows，D4 的 Handoff Dock 浮窗为真实 winit 窗口（创建/映射/关闭），并用 surfman widget surface + GL 自绘内容（清屏 + 顶部/左侧高亮条，`gl.read_pixels` 回读校验：WSL2 Xvfb `highlight_pixels=4920 total_pixels=43200`、Windows 原生 `highlight_pixels=7440 total_pixels=97200`，`APP_EXIT=0`）；真实 GPU 合成未验证。`tools/winit-smoke` 与 `tools/shell-servo-smoke` 均为独立 workspace，不影响主 workspace 的 24 个测试。`tools/shell-servo-smoke` 在壳层进程内直接创建真实 Servo `WebView` 并用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()`，`present` 到 `shell-compositor` 合成面并 `wait_fence` 完成 GPU Fence，回读红色页面像素 `red=477474`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`（无 panic/segfault）；Windows 原生（surfman WGL）同样实跑通过（`frames=7300 fences_ok=7301`、`red=478239`、`APP_EXIT=0`）。

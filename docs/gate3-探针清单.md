@@ -3,7 +3,7 @@
 > 对应：总书 **第五部分 Gate 3** 第 1 项（`human-shell` 可独立验证部分）、**2.4 租约感知 `Cold-Evicted` 内存仲裁与背压**、**2.3 紧急接管浮窗 / 一键派生协同**
 > 前置：Gate 2 第 1 项平台无关核心已落盘（`7619958`）
 > 规则：只写证伪；每条判据 0/1 机器可判。
-> 状态：☑ **通过（本机可验证部分）**（2026-12-28，D1–D14）；D4 的 Handoff Dock 浮窗为真实 winit 窗口并用 surfman widget surface + GL 自绘内容（WSL2 Xvfb 与 Windows 原生均回读校验通过），真实 GPU 合成未验证；S9 直接 `RenderingContext` 接线已由 `tools/shell-servo-smoke` 在 WSL2 Xvfb 与 Windows 原生（WGL）实跑通过　☐ 不通过
+> 状态：☑ **通过（本机可验证部分）**（2026-12-28，D1–D14）；D4 的 Handoff Dock 浮窗为真实 winit 窗口并用 surfman widget surface + GL 自绘内容（WSL2 Xvfb 与 Windows 原生均回读校验通过）；S9 直接 `RenderingContext` 接线 + 真实 GL Fence + 4 窗格 GPU 合成 pass 已由 `tools/shell-servo-smoke` 在 WSL2 Xvfb 与 Windows 原生（WGL，真实 GPU 驱动）实跑通过　☐ 不通过
 
 ---
 
@@ -30,7 +30,7 @@
 | D13 | `ShellSession` 工作区保存/恢复（平铺树 + 窗格会话元数据） | `save_workspace` 输出含 `tiling` 与 `panes`（`pane/session_id/url/title/owner`）的 JSON；`load_workspace` 恢复平铺树、窗格元数据与帧调度器，恢复后可继续分割；兼容仅含平铺树的旧格式；非法 JSON 返回 false 且不破坏现有布局 | ☑ 通过（`shell-app`：`shell_session_workspace_save_and_restore`） |
 | D14 | winit 0.30 真实窗口事件循环 smoke（S9/D4 部分） | 在 X11（Xvfb）下创建真实窗口；`ModifiersChanged` + `KeyboardInput` 解析 `Ctrl+Shift+H/V/W/P` 并驱动 `ShellSession::apply_action`（分割/关闭/命令面板）；`RedrawRequested` 中 `present` + `wait_fence` 完成 GPU Fence；可选经 `browserd-mcp` 控制面驱动真实 Servo `WebView` 并走 Handoff Dock 闭环；运行结束后打印汇总并正常退出（exit 0） | ☑ 通过（WSL2 Xvfb + xdotool：`frames=3113051 fences_ok=3113051 panes=4 active_surfaces=3`，4 个键位动作全部 `ok=true`，`dock_observed_poll=5 id=2097155`，`app_exit=0`；Windows 原生：`frames=347168 fences_ok=347168`，`dock window created/closed`，`app_exit=0`；MCP 联调：`navigate title="Winit Shell E2E" load_status=Complete`、`semantic.get_tree nodes=13 redacted=true leaked=false heading=true`、`handoff.release released=true was_suspended=true owner=human`、`restored=true`） |
 
-**结论**：☑ **通过（本机可验证部分）**（D1–D14；D4 的 Handoff Dock 浮窗为真实 winit 窗口并用 surfman widget surface + GL 自绘内容，WSL2 Xvfb 与 Windows 原生均回读校验通过；真实 GPU 合成未验证）　☐ 不通过
+**结论**：☑ **通过（本机可验证部分）**（D1–D14；D4 的 Handoff Dock 浮窗为真实 winit 窗口并用 surfman widget surface + GL 自绘内容，WSL2 Xvfb 与 Windows 原生均回读校验通过；S9 4 窗格 GPU 合成 pass 已在 Windows 原生 WGL（真实 GPU 驱动）实跑通过）　☐ 不通过
 
 ---
 
@@ -172,4 +172,4 @@ APP_EXIT=0
 APP_EXIT=0
 ```
 
-**说明**：本机为 Windows，D4 的 Handoff Dock 浮窗为真实 winit 窗口（创建/映射/关闭），并用 surfman widget surface + GL 自绘内容（清屏 + 顶部/左侧高亮条，`gl.read_pixels` 回读校验：WSL2 Xvfb `highlight_pixels=4920 total_pixels=43200`、Windows 原生 `highlight_pixels=7440 total_pixels=97200`，`APP_EXIT=0`）；真实 GPU 合成未验证。`tools/winit-smoke` 与 `tools/shell-servo-smoke` 均为独立 workspace，不影响主 workspace 的 24 个测试。`tools/shell-servo-smoke` 在壳层进程内直接创建真实 Servo `WebView` 并用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()`，`present` 到 `shell-compositor` 合成面并 `wait_fence` 完成 GPU Fence，回读红色页面像素 `red=477474`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`（无 panic/segfault）；Windows 原生（surfman WGL）同样实跑通过（`frames=7300 fences_ok=7301`、`red=478239`、`APP_EXIT=0`）；WSL2 追加真实 GL Fence 与 4 窗格 GPU 合成 pass（`gl_fences_ok=3540`、`composite_pixels=480000 composite_red=119377 composite_green=120000 composite_blue=120000 composite_yellow=120000`、`panes=5 active_surfaces=4`、`APP_EXIT=0`）。
+**说明**：本机为 Windows，D4 的 Handoff Dock 浮窗为真实 winit 窗口（创建/映射/关闭），并用 surfman widget surface + GL 自绘内容（清屏 + 顶部/左侧高亮条，`gl.read_pixels` 回读校验：WSL2 Xvfb `highlight_pixels=4920 total_pixels=43200`、Windows 原生 `highlight_pixels=7440 total_pixels=97200`，`APP_EXIT=0`）。`tools/winit-smoke` 与 `tools/shell-servo-smoke` 均为独立 workspace，不影响主 workspace 的 24 个测试。`tools/shell-servo-smoke` 在壳层进程内直接创建真实 Servo `WebView` 并用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()`，`present` 到 `shell-compositor` 合成面并 `wait_fence` 完成 GPU Fence，回读红色页面像素 `red=477474`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`（无 panic/segfault）；Windows 原生（surfman WGL）同样实跑通过（`frames=7300 fences_ok=7301`、`red=478239`、`APP_EXIT=0`）；WSL2 追加真实 GL Fence 与 4 窗格 GPU 合成 pass（`gl_fences_ok=3540`、`composite_pixels=480000 composite_red=119377 composite_green=120000 composite_blue=120000 composite_yellow=120000`、`panes=5 active_surfaces=4`、`APP_EXIT=0`）；Windows 原生（surfman WGL，真实 GPU 驱动）重编后实跑 4 窗格 GPU 合成 pass 两次一致：`frames=1160/1220 fences_ok=1161/1221 gl_fences_ok=1161/1221 panes=5 active_surfaces=4 composite_pixels=480000 composite_red=119561 composite_green=120000 composite_blue=120000 composite_yellow=120000 title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`。

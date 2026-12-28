@@ -50,6 +50,8 @@ shell-widgets    3 passed  (find_in_page_next_prev_wrap, select_popup_navigation
 合计 23 passed / 0 failed
 ```
 
+**Linux 跨平台复测（WSL2 Ubuntu 24.04，2026-12-28）**：`cargo test --workspace` → 23 passed / 0 failed（与 Windows 一致）。
+
 **落盘代码**：`crates/shell-hud/src/lib.rs`（`HandoffDock` / `SplitDelegate` / `MemoryArbiter` / `EvictedSessionRecord` / `CommandPalette` / `StyleSwitcher` / `TelemetryHud`）、`crates/shell-app/src/lib.rs`（`ShellSession` 无头壳层接线 + 合成面 attach/detach/present/wait_fence）、`crates/shell-compositor/src/lib.rs`（`SurfaceBudget` / `Compositor` / GPU Fence）、`crates/shell-tiling/src/lib.rs`（`Tiling::save_json` / `load_json` 工作区持久化）。
 
 **说明**：本机为 Windows，D4 的真实窗口渲染与控制面联调需要在对应平台（macOS / Linux 桌面）接线 `servo-core` 后补验；本清单只声明平台无关状态机逻辑通过。

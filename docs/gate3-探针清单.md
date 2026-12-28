@@ -3,7 +3,7 @@
 > 对应：总书 **第五部分 Gate 3** 第 1 项（`human-shell` 可独立验证部分）、**2.4 租约感知 `Cold-Evicted` 内存仲裁与背压**、**2.3 紧急接管浮窗 / 一键派生协同**
 > 前置：Gate 2 第 1 项平台无关核心已落盘（`7619958`）
 > 规则：只写证伪；每条判据 0/1 机器可判。
-> 状态：☑ **通过（本机可验证部分）**（2026-12-28，D1–D14）；D4 的 Handoff Dock 浮窗为真实 winit 窗口（未做 GPU 自绘内容），真实 GPU 合成未验证　☐ 不通过
+> 状态：☑ **通过（本机可验证部分）**（2026-12-28，D1–D14）；D4 的 Handoff Dock 浮窗为真实 winit 窗口（未做 GPU 自绘内容），真实 GPU 合成未验证；S9 直接 `RenderingContext` 接线已由 `tools/shell-servo-smoke` 在 WSL2 Xvfb 实跑通过　☐ 不通过
 
 ---
 
@@ -140,4 +140,13 @@ dock_after_exit=
 app_exit=0
 ```
 
-**说明**：本机为 Windows，D4 的 Handoff Dock 浮窗为真实 winit 窗口（创建/映射/关闭），未做 GPU 自绘内容；真实 GPU 合成未验证。`tools/winit-smoke` 为独立 workspace，不影响主 workspace 的 24 个测试。
+**S9 直接 `RenderingContext` 接线（WSL2 Xvfb :97，2026-12-28）**
+
+```text
+[shell-servo-smoke] window created id=WindowId(2097154)
+[shell-servo-smoke] readback pixels=480000 non_blank=480000 red=0
+[shell-servo-smoke] frames=9700 fences_ok=9700 panes=2 active_surfaces=1 pixels=480000 non_blank=480000 red=477474 title="Shell Servo S9" load_status="Complete"
+APP_EXIT=0
+```
+
+**说明**：本机为 Windows，D4 的 Handoff Dock 浮窗为真实 winit 窗口（创建/映射/关闭），未做 GPU 自绘内容；真实 GPU 合成未验证。`tools/winit-smoke` 与 `tools/shell-servo-smoke` 均为独立 workspace，不影响主 workspace 的 24 个测试。`tools/shell-servo-smoke` 在壳层进程内直接创建真实 Servo `WebView` 并用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()`，`present` 到 `shell-compositor` 合成面并 `wait_fence` 完成 GPU Fence，回读红色页面像素 `red=477474`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`（无 panic/segfault）。

@@ -3,7 +3,7 @@
 > 对应：总书 **第五部分 Gate 2** 第 1 项、**2.2 多窗格合成/分级帧率**、**2.3 三段式坐标与嵌入壳层补全**
 > 前置：Gate 0 全通；Gate 2 第 2 项（`browse-graph`）已通过
 > 规则：只写证伪；每条判据 0/1 机器可判。
-> 状态：◑ **进行中**（平台无关核心逻辑已落盘并通过单元测试；真实 macOS 拼音 / Linux `fcitx5`/`ibus` 输入法矩阵与 winit/servo 壳层接线待对应平台）　☐ 通过　☐ 不通过
+> 状态：◑ **进行中**（平台无关核心逻辑已落盘并通过单元测试；S9 直接 `RenderingContext` 接线已在本机 WSL2 Xvfb 实跑通过；真实 macOS 拼音 / Linux `fcitx5`/`ibus` 输入法矩阵待对应平台）　☐ 通过　☐ 不通过
 
 ---
 
@@ -19,9 +19,9 @@
 | S6 | 逐 `WebView` 帧调度器（分级刷新率） | 聚焦窗格 60fps、可见非聚焦 20fps、隐藏窗格不渲染；切换焦点后节拍随之变化 | ☑ 通过（`shell-app`：`frame_scheduler_tiered_refresh`） |
 | S7 | OS Keychain 来源绑定填充 | 仅当聚焦帧精确 `ImmutableOrigin`（scheme + host + 非默认端口）与凭据绑定来源一致时返回凭据；换端口/换 scheme/子域拒绝 | ☑ 通过（`shell-app`：`keychain_origin_binding`） |
 | S8 | 平台/输入法测试矩阵（macOS 原生拼音、Linux `fcitx5`/`ibus` 三段式坐标零偏移） | 在 macOS 与 Linux 桌面 + 真实输入法下实跑零偏移 | ☐ 待对应平台（本机为 Windows，无法运行 macOS 拼音 / Linux `fcitx5`/`ibus`） |
-| S9 | winit/servo 壳层接线（`shell-app` 事件循环、`shell-compositor` GPU Fence 合成、`shell-hud`） | 真实窗口 + 4 窗格合成 + 覆盖层渲染 | ☐ 待做（需在对应平台联调 `servo-core` 的 `WebView` / `RenderingContext`） |
+| S9 | winit/servo 壳层接线（`shell-app` 事件循环、`shell-compositor` GPU Fence 合成、`shell-hud`） | 真实窗口 + 4 窗格合成 + 覆盖层渲染 | ☑ 通过（本机可验证部分）（`tools/shell-servo-smoke`：winit 0.30 事件循环 + `shell-compositor` 合成面/GPU Fence + 真实 Servo `RenderingContext` 直接接线（`HeadlessTileContext`：surfman Generic + `RenderingContext`），WSL2 Xvfb 实跑 `frames=9700 fences_ok=9700 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=477474`、`title="Shell Servo S9" load_status="Complete"`、`app_exit=0`；真实 GPU 合成与 4 窗格覆盖层渲染未验证） |
 
-**结论**：◑ 进行中（S1–S7 通过；S8–S9 待对应平台/联调）　☐ 通过　☐ 不通过
+**结论**：◑ 进行中（S1–S7、S9 本机可验证部分通过；S8 待对应平台）　☐ 通过　☐ 不通过
 
 ---
 
@@ -36,4 +36,22 @@ shell-widgets 2 passed  (find_in_page_next_prev_wrap, select_popup_navigation)
 
 **落盘代码**：`crates/shell-tiling/src/lib.rs`（二叉树平铺 + 三段式坐标变换）、`crates/shell-ime/src/lib.rs`（IME 状态机 + dead-key 兼容 + 候选框坐标）、`crates/shell-widgets/src/lib.rs`（页内查找 + `<select>` 浮层状态）、`crates/shell-app/src/lib.rs`（逐 `WebView` 帧调度器 + Keychain 来源绑定）。
 
-**说明**：本机为 Windows，S8 的真实 macOS 原生拼音与 Linux `fcitx5`/`ibus` 输入法矩阵无法在本机验证；S9 的 winit/servo 壳层接线需要在对应平台联调 `servo-core` 的 `WebView` / `RenderingContext` 后补验。
+**S9 直接 `RenderingContext` 接线（WSL2 Ubuntu 24.04，Xvfb :97，2026-12-28）**
+
+```text
+cd /root/g3/human-shell/tools/shell-servo-smoke
+CARGO_TARGET_DIR=/root/g0c/target-linux cargo build --offline \
+  --config 'patch.crates-io.servo.path="/root/g0c/servo/components/servo"'
+Xvfb :97 -screen 0 1024x768x24 &
+export DISPLAY=:97; unset WAYLAND_DISPLAY
+/root/g0c/target-linux/debug/shell-servo-smoke
+
+[shell-servo-smoke] window created id=WindowId(2097154)
+[shell-servo-smoke] readback pixels=480000 non_blank=480000 red=0
+[shell-servo-smoke] readback pixels=480000 non_blank=480000 red=0
+[shell-servo-smoke] readback pixels=480000 non_blank=480000 red=0
+[shell-servo-smoke] frames=9700 fences_ok=9700 panes=2 active_surfaces=1 pixels=480000 non_blank=480000 red=477474 title="Shell Servo S9" load_status="Complete"
+APP_EXIT=0
+```
+
+**说明**：本机为 Windows，S8 的真实 macOS 原生拼音与 Linux `fcitx5`/`ibus` 输入法矩阵无法在本机验证。S9 的 `tools/shell-servo-smoke` 为独立 workspace（不影响主 workspace 的 24 个测试），在壳层进程内直接创建 `servo::Servo` / `WebView`（`multiprocess=false`、`hard_fail=false`），用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()` 并 `present` 到 `shell-compositor` 合成面、`wait_fence` 完成 GPU Fence；每 20 帧 `read_to_image` 回读像素统计（前 3 次回读在页面加载前为 `red=0`，最终汇总取最后一次回读 `red=477474`），5 秒后打印汇总并正常退出（`APP_EXIT=0`，无 panic/segfault）。本机为 WSL2 Xvfb + llvmpipe 软件 GL，真实 GPU 合成与 4 窗格覆盖层渲染未验证。

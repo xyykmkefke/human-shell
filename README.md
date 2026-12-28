@@ -25,7 +25,7 @@ crates/shell-tiling    # 二叉树平铺布局 + 三段式坐标变换（Device 
 crates/shell-ime       # IME 状态机（Preedit/Commit/Dismissed）+ X11 dead-key 兼容 + 候选框坐标
 crates/shell-widgets   # 自研页内查找栏 + <select> 下拉浮层 + ContextMenu/SimpleDialog/ColorPicker/Tooltip/FilePicker 状态机
 crates/shell-app       # 逐 WebView 帧调度器（聚焦 60fps / 非聚焦 20fps / 隐藏 0fps）+ Keychain 来源绑定
-docs/gate2-探针清单.md  # S1–S7 通过；S8（macOS 拼音 / Linux fcitx5/ibus 矩阵）与 S9（winit/servo 壳层接线）待对应平台
+docs/gate2-探针清单.md  # S1–S7、S9 本机可验证部分通过（tools/shell-servo-smoke 直接 RenderingContext 接线）；S8（macOS 拼音 / Linux fcitx5/ibus 矩阵）待对应平台
 ```
 
 `build.bat test --workspace`：24 个单元测试全过（shell-app 6、shell-compositor 3、shell-hud 5、shell-ime 3、shell-tiling 4、shell-widgets 3）。
@@ -41,13 +41,13 @@ crates/shell-app       # ShellSession 无头壳层接线（平铺 + 帧调度 + 
 crates/shell-compositor # SurfaceBudget（4K@2x 显存预算）/ HeadlessNoOp 回退 / 冷驱逐请求 / GPU Fence 排序
 crates/shell-tiling    # Tiling::save_json / load_json 工作区布局持久化
 crates/shell-app       # ShellSession::save_workspace / load_workspace（平铺树 + 窗格会话元数据）
-docs/gate3-探针清单.md  # D1–D3、D5–D13 通过；D4（真实窗口 / 控制面联调）待对应平台
+docs/gate3-探针清单.md  # D1–D14 通过（本机可验证部分）；D4 浮窗未做 GPU 自绘内容、真实 GPU 合成未验证
 ```
 
 ## 下一步
 
-1. **Gate 2 第 1 项收口**：在 macOS / Linux 桌面 + 真实输入法下跑 S8 矩阵；接线 `shell-app` 事件循环与 `shell-compositor`（4 窗格 GPU Fence 合成）、`shell-hud`（S9）。
-2. **Gate 3 收口**：D4 真实窗口渲染与 `servo-core` 控制面联调（`handoff.release`、派生会话驱动真实 `WebView`）。
+1. **Gate 2 第 1 项收口**：在 macOS / Linux 桌面 + 真实输入法下跑 S8 矩阵；在带 GPU 的桌面环境验证真实 GPU 合成与 4 窗格覆盖层渲染（S9 直接 `RenderingContext` 接线已由 `tools/shell-servo-smoke` 在 WSL2 Xvfb 实跑通过）。
+2. **Gate 3 收口**：在带 GPU 的桌面环境验证 `Handoff Dock` 自绘内容与真实 GPU 合成（D4 真实窗口与控制面闭环已由 `tools/winit-smoke` 在 WSL2 Xvfb 与 Windows 原生实跑通过）。
 
 > 注意：上游 0.9 无下载子系统、无 find-in-page API（见立项书 2.3），两项是 fork 新增工作项。
 

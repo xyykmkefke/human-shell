@@ -1,0 +1,6 @@
+[package]
+name = "shell-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "human-shell · 逐 WebView 帧调度器（分级刷新率）+ OS Keychain 来源绑定填充逻辑"

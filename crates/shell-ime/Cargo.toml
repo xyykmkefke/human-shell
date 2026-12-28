@@ -1,0 +1,9 @@
+[package]
+name = "shell-ime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "human-shell · 系统原生 CJK 输入法桥接状态机（ImeEvent / InputMethodControl / X11 dead-key 兼容）"
+
+[dependencies]
+shell-tiling = { path = "../shell-tiling" }

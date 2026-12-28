@@ -1,7 +1,7 @@
 # human-shell · 工作文件夹
 
 > **项目二**：去标签化零拷贝原生桌面工作台与宿主外壳
-> **状态**：已立项（v3.4）·　**启动条件：Gate 0 通过**（Gate 0 已含「最小版 human-shell」）
+> **状态**：已立项（v3.4）·　**启动条件：Gate 0 通过**（Gate 0 已含「最小版 human-shell」）　|　**Gate 2 第 1 项 ◑ 进行中**（2026-12-28）：平台无关核心逻辑（三段式坐标 / 平铺 / IME 状态机 / 页内查找 / `<select>` 浮层 / 逐 WebView 帧调度器 / Keychain 来源绑定）已落盘并通过单元测试，详 [`docs/gate2-探针清单.md`](docs/gate2-探针清单.md)；真实 macOS 拼音 / Linux `fcitx5`/`ibus` 矩阵与 winit/servo 壳层接线待对应平台
 > **立项书**：[立项说明书.md](立项说明书.md)　|　总书：[co-driving-browser/00-总书/个人人机共驾浏览器集群-立项总书-v3.4.md](https://github.com/xyykmkefke/co-driving-browser/blob/main/00-总书/个人人机共驾浏览器集群-立项总书-v3.4.md)
 
 - **交付形态**：集群主可执行程序（静态链接 `servo-core` 主进程库，启动时经继承的匿名 `socketpair` 接收唯一 `Human` 能力令牌）
@@ -18,11 +18,22 @@ crates/shell-widgets/      # OSR 覆盖层（EmbedderControl::{SelectElement,Con
 crates/shell-hud/          # 命令面板 / 遥测 HUD / Stylo 规则切换 / Handoff Dock / 探索树
 ```
 
+## 已落盘（Gate 2 第 1 项，2026-12-28）
+
+```text
+crates/shell-tiling    # 二叉树平铺布局 + 三段式坐标变换（Device px ↔ Window px ↔ Screen px，零偏移）
+crates/shell-ime       # IME 状态机（Preedit/Commit/Dismissed）+ X11 dead-key 兼容 + 候选框坐标
+crates/shell-widgets   # 自研页内查找栏 + <select> 下拉浮层状态机
+crates/shell-app       # 逐 WebView 帧调度器（聚焦 60fps / 非聚焦 20fps / 隐藏 0fps）+ Keychain 来源绑定
+docs/gate2-探针清单.md  # S1–S7 通过；S8（macOS 拼音 / Linux fcitx5/ibus 矩阵）与 S9（winit/servo 壳层接线）待对应平台
+```
+
+`build.bat test --workspace`：10 个单元测试全过（shell-app 2、shell-ime 3、shell-tiling 3、shell-widgets 2）。
+
 ## 下一步
 
-1. **Gate 0 最小版**（与 `servo-core` 联调）：4 窗格 GPU Fence 零拷贝合成 → 关窗转 `HeadlessNoOp` → 重开恢复、缓存零重载。
-2. **Gate 2**：OSR 壳层与输入法矩阵、`<select>` 浮层、自研页内查找（fork 新增 API）、Keychain 填充、分级帧率（逐 `WebView` 帧调度器）。
-3. **Gate 3**：`Handoff Dock`、`Split & Delegate`。
+1. **Gate 2 第 1 项收口**：在 macOS / Linux 桌面 + 真实输入法下跑 S8 矩阵；接线 `shell-app` 事件循环与 `shell-compositor`（4 窗格 GPU Fence 合成）、`shell-hud`（S9）。
+2. **Gate 3**：`Handoff Dock`、`Split & Delegate`。
 
 > 注意：上游 0.9 无下载子系统、无 find-in-page API（见立项书 2.3），两项是 fork 新增工作项。
 

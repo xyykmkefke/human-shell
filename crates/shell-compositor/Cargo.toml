@@ -1,0 +1,9 @@
+[package]
+name = "shell-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "human-shell · 多窗格合成 / GPU Fence / 显存预算"
+
+[dependencies]
+shell-tiling = { path = "../shell-tiling" }

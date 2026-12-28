@@ -6,6 +6,7 @@ members = [
     "crates/shell-widgets",
     "crates/shell-app",
     "crates/shell-hud",
+    "crates/shell-compositor",
 ]
 
 [workspace.package]

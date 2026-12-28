@@ -86,6 +86,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shell-compositor"
+version = "0.1.0"
+dependencies = [
+ "shell-tiling",
+]
+
+[[package]]
 name = "shell-hud"
 version = "0.1.0"
 dependencies = [

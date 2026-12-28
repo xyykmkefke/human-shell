@@ -517,6 +517,105 @@ impl CommandPalette {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stylo 网页重排规则切换器 + 引擎遥测 HUD（总书 2.3）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StyleRuleSet {
+    #[default]
+    Default,
+    /// 纯净阅读流
+    PureReading,
+    /// 代码文档双栏
+    CodeDocsTwoColumn,
+}
+
+impl StyleRuleSet {
+    pub fn label(self) -> &'static str {
+        match self {
+            StyleRuleSet::Default => "default",
+            StyleRuleSet::PureReading => "pure-reading",
+            StyleRuleSet::CodeDocsTwoColumn => "code-docs-two-column",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            StyleRuleSet::Default => StyleRuleSet::PureReading,
+            StyleRuleSet::PureReading => StyleRuleSet::CodeDocsTwoColumn,
+            StyleRuleSet::CodeDocsTwoColumn => StyleRuleSet::Default,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StyleSwitcher {
+    current: StyleRuleSet,
+    per_pane: std::collections::BTreeMap<u64, StyleRuleSet>,
+}
+
+impl StyleSwitcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn current(&self) -> StyleRuleSet {
+        self.current
+    }
+
+    /// 全局循环切换规则集。
+    pub fn switch(&mut self) -> StyleRuleSet {
+        self.current = self.current.next();
+        self.current
+    }
+
+    pub fn set_for_pane(&mut self, pane: PaneId, set: StyleRuleSet) {
+        self.per_pane.insert(pane.0, set);
+    }
+
+    pub fn for_pane(&self, pane: PaneId) -> StyleRuleSet {
+        self.per_pane.get(&pane.0).copied().unwrap_or(self.current)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TelemetrySnapshot {
+    pub fps: f64,
+    pub memory_in_use: u64,
+    pub memory_budget: u64,
+    pub active_sessions: usize,
+    pub evicted_sessions: usize,
+    pub handoff_suspended: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TelemetryHud {
+    snapshot: TelemetrySnapshot,
+}
+
+impl TelemetryHud {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&mut self, snapshot: TelemetrySnapshot) {
+        self.snapshot = snapshot;
+    }
+
+    pub fn snapshot(&self) -> &TelemetrySnapshot {
+        &self.snapshot
+    }
+
+    pub fn memory_ratio(&self) -> f64 {
+        if self.snapshot.memory_budget == 0 {
+            0.0
+        } else {
+            self.snapshot.memory_in_use as f64 / self.snapshot.memory_budget as f64
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +814,36 @@ mod tests {
         assert_eq!(p.selected().unwrap().session_id, "s1");
         p.prev();
         assert_eq!(p.selected().unwrap().session_id, "s3");
+    }
+
+    #[test]
+    fn style_switcher_and_telemetry_hud() {
+        let mut sw = StyleSwitcher::new();
+        assert_eq!(sw.current(), StyleRuleSet::Default);
+        assert_eq!(sw.switch(), StyleRuleSet::PureReading);
+        assert_eq!(sw.switch(), StyleRuleSet::CodeDocsTwoColumn);
+        assert_eq!(sw.switch(), StyleRuleSet::Default);
+        // 逐窗格覆盖
+        sw.set_for_pane(PaneId(2), StyleRuleSet::PureReading);
+        assert_eq!(sw.for_pane(PaneId(2)), StyleRuleSet::PureReading);
+        assert_eq!(sw.for_pane(PaneId(1)), StyleRuleSet::Default);
+        sw.switch();
+        assert_eq!(sw.for_pane(PaneId(1)), StyleRuleSet::PureReading);
+        assert_eq!(sw.for_pane(PaneId(2)), StyleRuleSet::PureReading);
+        assert_eq!(StyleRuleSet::CodeDocsTwoColumn.label(), "code-docs-two-column");
+
+        let mut hud = TelemetryHud::new();
+        assert_eq!(hud.memory_ratio(), 0.0);
+        hud.update(TelemetrySnapshot {
+            fps: 59.5,
+            memory_in_use: 750,
+            memory_budget: 1000,
+            active_sessions: 3,
+            evicted_sessions: 2,
+            handoff_suspended: 1,
+        });
+        assert_eq!(hud.snapshot().fps, 59.5);
+        assert_eq!(hud.snapshot().evicted_sessions, 2);
+        assert!((hud.memory_ratio() - 0.75).abs() < 1e-9);
     }
 }

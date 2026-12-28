@@ -21,24 +21,29 @@
 | D4 | 真实窗口 / 控制面联调 | `Handoff Dock` 浮窗渲染、`handoff.release` 经控制面下发、派生会话经 `browserd-mcp` 驱动真实 `WebView` | ☐ 待做（需对应平台联调 `servo-core` 控制面与 `shell-compositor`） |
 | D5 | 命令面板模糊检索活跃与冷驱逐会话（总书 2.3） | 大小写不敏感子序列匹配（标题 / URL / session_id），连续命中加分；活跃与 `ColdEvicted` 会话都能被检索；`next`/`prev` 循环回绕；空查询返回全部 | ☑ 通过（`shell-hud`：`command_palette_fuzzy_search_active_and_evicted`） |
 | D6 | 无头壳层会话接线（S9/D4 平台无关部分） | `ShellSession` 把平铺分屏 + 帧调度器 + 命令面板 + `HandoffDock` + `SplitDelegate` + `MemoryArbiter` 串成一个状态机：开窗格/派生 Agent 分屏/挂起接管/释放/外部逃生舱/冷驱逐后隐藏窗格不再参与帧调度 | ☑ 通过（`shell-app`：`shell_session_wires_handoff_delegate_and_palette`） |
+| D7 | 多窗格合成显存预算与 GPU Fence（`shell-compositor`） | 单面字节 = 宽×高×4B/px×缓冲数（4K 单/双 ≈ 33/66MB，4K@2x 单/双 ≈ 132/265MB，默认 4 面 ≈ 1.06GB）；超预算/超活跃数时折叠窗格回退 `HeadlessNoOp`，强制合成窗格返回错误并登记冷驱逐请求；`present` 插入 GPU Fence，`wait_fence` 按序完成；`HeadlessNoOp` 不提交 GPU | ☑ 通过（`shell-compositor`：`surface_bytes_match_4k_math`、`budget_fallback_to_headless_and_cold_evict`、`gpu_fence_ordering_and_headless_no_submit`） |
+| D8 | Stylo 规则切换器 + 遥测 HUD（总书 2.3） | 规则集循环切换（default → pure-reading → code-docs-two-column），支持逐窗格覆盖；遥测快照含 fps / 内存占用与预算 / 活跃与冷驱逐会话数 / 挂起数，`memory_ratio` 正确 | ☑ 通过（`shell-hud`：`style_switcher_and_telemetry_hud`） |
 
-**结论**：◑ 平台无关核心通过（D1–D3、D5、D6）；D4 待对应平台联调　☐ 通过　☐ 不通过
+**结论**：◑ 平台无关核心通过（D1–D3、D5–D8）；D4 待对应平台联调　☐ 通过　☐ 不通过
 
 ---
 
 ## 2. 实测记录（2026-12-28，Windows，`build.bat test --workspace`）
 
 ```text
-shell-app     3 passed  (frame_scheduler_tiered_refresh, keychain_origin_binding,
-                         shell_session_wires_handoff_delegate_and_palette)
-shell-hud     4 passed  (handoff_dock_takeover_and_external_escape, split_and_delegate_spawns_isolated_agent_session,
-                         lease_aware_cold_eviction_and_backpressure, command_palette_fuzzy_search_active_and_evicted)
-shell-ime     3 passed
-shell-tiling  3 passed
-shell-widgets 2 passed
-合计 15 passed / 0 failed
+shell-app        3 passed  (frame_scheduler_tiered_refresh, keychain_origin_binding,
+                            shell_session_wires_handoff_delegate_and_palette)
+shell-compositor 3 passed  (surface_bytes_match_4k_math, budget_fallback_to_headless_and_cold_evict,
+                            gpu_fence_ordering_and_headless_no_submit)
+shell-hud        5 passed  (handoff_dock_takeover_and_external_escape, split_and_delegate_spawns_isolated_agent_session,
+                            lease_aware_cold_eviction_and_backpressure, command_palette_fuzzy_search_active_and_evicted,
+                            style_switcher_and_telemetry_hud)
+shell-ime        3 passed
+shell-tiling     3 passed
+shell-widgets    2 passed
+合计 19 passed / 0 failed
 ```
 
-**落盘代码**：`crates/shell-hud/src/lib.rs`（`HandoffDock` / `SplitDelegate` / `MemoryArbiter` / `EvictedSessionRecord` / `CommandPalette`）、`crates/shell-app/src/lib.rs`（`ShellSession` 无头壳层接线）。
+**落盘代码**：`crates/shell-hud/src/lib.rs`（`HandoffDock` / `SplitDelegate` / `MemoryArbiter` / `EvictedSessionRecord` / `CommandPalette` / `StyleSwitcher` / `TelemetryHud`）、`crates/shell-app/src/lib.rs`（`ShellSession` 无头壳层接线）、`crates/shell-compositor/src/lib.rs`（`SurfaceBudget` / `Compositor` / GPU Fence）。
 
 **说明**：本机为 Windows，D4 的真实窗口渲染与控制面联调需要在对应平台（macOS / Linux 桌面）接线 `servo-core` 后补验；本清单只声明平台无关状态机逻辑通过。

@@ -277,7 +277,9 @@ impl CompositeTarget {
         }
     }
 
-    fn composite(&self, gl: &Rc<dyn gl::Gl>, src_fbo: gl::GLuint) -> (usize, usize, usize) {
+    fn composite(&self, gl: &Rc<dyn gl::Gl>, src_fbo: gl::GLuint) -> (usize, usize, usize, usize, usize) {
+        let half_w = self.width / 2;
+        let half_h = self.height / 2;
         gl.bind_framebuffer(gl::READ_FRAMEBUFFER, src_fbo);
         gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, self.fbo);
         gl.blit_framebuffer(
@@ -287,15 +289,21 @@ impl CompositeTarget {
             self.height,
             0,
             0,
-            self.width,
-            self.height,
+            half_w,
+            half_h,
             gl::COLOR_BUFFER_BIT,
             gl::NEAREST,
         );
         gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo);
         gl.enable(gl::SCISSOR_TEST);
-        gl.scissor(self.width - 200, 0, 200, self.height);
+        gl.scissor(half_w, 0, half_w, half_h);
+        gl.clear_color(0.1, 0.8, 0.2, 1.0);
+        gl.clear(gl::COLOR_BUFFER_BIT);
+        gl.scissor(0, half_h, half_w, half_h);
         gl.clear_color(0.1, 0.3, 0.9, 1.0);
+        gl.clear(gl::COLOR_BUFFER_BIT);
+        gl.scissor(half_w, half_h, half_w, half_h);
+        gl.clear_color(0.95, 0.85, 0.1, 1.0);
         gl.clear(gl::COLOR_BUFFER_BIT);
         gl.disable(gl::SCISSOR_TEST);
         let raw = gl.read_pixels(
@@ -307,17 +315,23 @@ impl CompositeTarget {
             gl::UNSIGNED_BYTE,
         );
         let mut red = 0usize;
-        let mut overlay = 0usize;
+        let mut green = 0usize;
+        let mut blue = 0usize;
+        let mut yellow = 0usize;
         for px in raw.chunks_exact(4) {
-            if px[0] > 180 && px[1] < 80 && px[2] < 80 {
+            let (r, g, b) = (px[0], px[1], px[2]);
+            if r > 180 && g < 80 && b < 80 {
                 red += 1;
-            }
-            if px[2] > 180 && px[0] < 80 {
-                overlay += 1;
+            } else if g > 180 && r < 80 && b < 80 {
+                green += 1;
+            } else if b > 180 && r < 80 && g < 80 {
+                blue += 1;
+            } else if r > 200 && g > 180 && b < 80 {
+                yellow += 1;
             }
         }
         gl.bind_framebuffer(gl::FRAMEBUFFER, src_fbo);
-        (raw.len() / 4, red, overlay)
+        (raw.len() / 4, red, green, blue, yellow)
     }
 }
 
@@ -342,7 +356,7 @@ struct App {
     started: Instant,
     exiting: bool,
     last_readback: Option<(usize, usize, usize)>,
-    composite_stats: Option<(usize, usize, usize)>,
+    composite_stats: Option<(usize, usize, usize, usize, usize)>,
     readback_count: u32,
 }
 
@@ -384,6 +398,14 @@ impl App {
             .session
             .open_pane("human-s1", &url, "Shell Servo S9", "human");
         self.pane = Some(pane);
+        for i in 1..=3 {
+            self.session.open_pane(
+                &format!("agent-a{i}-s1"),
+                &url,
+                &format!("Agent Pane {i}"),
+                &format!("agent:a{i}"),
+            );
+        }
 
         let context = match HeadlessTileContext::new(800, 600) {
             Ok(c) => Rc::new(c),
@@ -501,9 +523,10 @@ impl App {
             .as_ref()
             .map(|w| format!("{:?}", w.load_status()))
             .unwrap_or_default();
-        let (comp_pixels, comp_red, comp_overlay) = self.composite_stats.unwrap_or((0, 0, 0));
+        let (comp_pixels, comp_red, comp_green, comp_blue, comp_yellow) =
+            self.composite_stats.unwrap_or((0, 0, 0, 0, 0));
         println!(
-            "[shell-servo-smoke] frames={} fences_ok={} gl_fences_ok={} panes={} active_surfaces={} pixels={} non_blank={} red={} composite_pixels={} composite_red={} composite_overlay={} title={:?} load_status={:?}",
+            "[shell-servo-smoke] frames={} fences_ok={} gl_fences_ok={} panes={} active_surfaces={} pixels={} non_blank={} red={} composite_pixels={} composite_red={} composite_green={} composite_blue={} composite_yellow={} title={:?} load_status={:?}",
             self.frames,
             self.fences_ok,
             self.gl_fences_ok,
@@ -514,7 +537,9 @@ impl App {
             red,
             comp_pixels,
             comp_red,
-            comp_overlay,
+            comp_green,
+            comp_blue,
+            comp_yellow,
             title,
             load_status
         );

@@ -278,6 +278,97 @@ impl ShellSession {
         }
     }
 
+    /// 保存工作区（平铺树 + 窗格会话元数据）为 JSON。
+    pub fn save_workspace(&self) -> String {
+        let tiling: serde_json::Value =
+            serde_json::from_str(&self.delegate.tiling().save_json()).unwrap_or(serde_json::Value::Null);
+        let panes: Vec<serde_json::Value> = self
+            .panes
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "pane": p.pane.0,
+                    "session_id": p.session_id,
+                    "url": p.url,
+                    "title": p.title,
+                    "owner": p.owner,
+                })
+            })
+            .collect();
+        serde_json::json!({ "version": 1, "tiling": tiling, "panes": panes }).to_string()
+    }
+
+    /// 从 JSON 恢复工作区：平铺树 + 窗格会话元数据；兼容仅含平铺树的旧格式。
+    pub fn load_workspace(&mut self, json: &str) -> bool {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+            return false;
+        };
+        let (tiling_json, saved_panes) = if let Some(t) = value.get("tiling") {
+            let panes: Vec<PaneSession> = value
+                .get("panes")
+                .and_then(|p| p.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            Some(PaneSession {
+                                pane: PaneId(p.get("pane")?.as_u64()?),
+                                session_id: p.get("session_id")?.as_str()?.to_string(),
+                                url: p.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string(),
+                                title: p.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string(),
+                                owner: p.get("owner").and_then(|o| o.as_str()).unwrap_or("human").to_string(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (t.to_string(), panes)
+        } else {
+            (json.to_string(), Vec::new())
+        };
+        let Some(tiling) = Tiling::load_json(&tiling_json) else {
+            return false;
+        };
+        let panes: Vec<PaneId> = tiling
+            .layout(self.window)
+            .into_iter()
+            .map(|(pane, _)| pane)
+            .collect();
+        let existing = self.panes.clone();
+        let mut next_panes: Vec<PaneSession> = Vec::new();
+        let mut added: Vec<String> = Vec::new();
+        for pane in &panes {
+            if let Some(saved) = saved_panes.iter().find(|p| p.pane == *pane) {
+                next_panes.push(saved.clone());
+            } else if let Some(old) = existing.iter().find(|p| p.pane == *pane) {
+                next_panes.push(old.clone());
+            } else {
+                let sid = format!("pane-{}", pane.0);
+                next_panes.push(PaneSession {
+                    pane: *pane,
+                    session_id: sid.clone(),
+                    url: String::new(),
+                    title: "恢复窗格".into(),
+                    owner: "human".into(),
+                });
+                added.push(sid);
+            }
+        }
+        for sid in added {
+            self.palette.add(&sid, "恢复窗格", "", PaletteState::Active);
+        }
+        self.panes = next_panes;
+        *self.delegate.tiling_mut() = tiling;
+        let mut scheduler = FrameScheduler::new(FrameBudget::default());
+        for pane in &panes {
+            scheduler.register(pane.0);
+        }
+        if let Some(first) = panes.first() {
+            scheduler.set_focused(first.0);
+        }
+        self.scheduler = scheduler;
+        true
+    }
+
     /// 执行全键盘平铺动作（由 `Keymap` 解析出的 `Action` 驱动）。
     pub fn apply_action(&mut self, action: Action) -> bool {
         match action {
@@ -650,6 +741,30 @@ mod tests {
         assert!(!s.palette_open);
         assert!(s.apply_action(Action::OpenFind));
         assert!(s.find_open);
+    }
+
+    #[test]
+    fn shell_session_workspace_save_and_restore() {
+        let mut s = ShellSession::new(Rect::new(0.0, 0.0, 1000.0, 800.0));
+        let p2 = s.open_pane("human-s1", "https://docs.rs/servo", "Servo 文档", "human");
+        s.focus(p2);
+        assert!(s.apply_action(Action::SplitHorizontal));
+        let json = s.save_workspace();
+
+        let mut restored = ShellSession::new(Rect::new(0.0, 0.0, 1000.0, 800.0));
+        assert!(restored.load_workspace(&json));
+        assert_eq!(restored.panes.len(), 3);
+        assert_eq!(restored.delegate.tiling().layout(restored.window).len(), 3);
+        assert!(restored
+            .panes
+            .iter()
+            .any(|p| p.session_id == "human-s1" && p.url == "https://docs.rs/servo"));
+        // 恢复后仍可继续分割
+        assert!(restored.apply_action(Action::SplitVertical));
+        assert_eq!(restored.panes.len(), 4);
+        // 非法 JSON 不破坏现有布局
+        assert!(!restored.load_workspace("not json"));
+        assert_eq!(restored.panes.len(), 4);
     }
 
     #[test]

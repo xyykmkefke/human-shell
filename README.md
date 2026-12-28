@@ -28,7 +28,7 @@ crates/shell-app       # 逐 WebView 帧调度器（聚焦 60fps / 非聚焦 20f
 docs/gate2-探针清单.md  # S1–S7 通过；S8（macOS 拼音 / Linux fcitx5/ibus 矩阵）与 S9（winit/servo 壳层接线）待对应平台
 ```
 
-`build.bat test --workspace`：23 个单元测试全过（shell-app 5、shell-compositor 3、shell-hud 5、shell-ime 3、shell-tiling 4、shell-widgets 3）。
+`build.bat test --workspace`：24 个单元测试全过（shell-app 6、shell-compositor 3、shell-hud 5、shell-ime 3、shell-tiling 4、shell-widgets 3）。
 
 ## 已落盘（Gate 3 `human-shell` 侧平台无关核心，2026-12-28）
 
@@ -40,7 +40,8 @@ crates/shell-hud       # HandoffDock（接管浮窗 + 外部逃生舱 + Blocked-
 crates/shell-app       # ShellSession 无头壳层接线（平铺 + 帧调度 + 命令面板 + HandoffDock + SplitDelegate + MemoryArbiter + 合成面 attach/detach/present/wait_fence）+ Keymap 全键盘平铺动作
 crates/shell-compositor # SurfaceBudget（4K@2x 显存预算）/ HeadlessNoOp 回退 / 冷驱逐请求 / GPU Fence 排序
 crates/shell-tiling    # Tiling::save_json / load_json 工作区布局持久化
-docs/gate3-探针清单.md  # D1–D3、D5–D12 通过；D4（真实窗口 / 控制面联调）待对应平台
+crates/shell-app       # ShellSession::save_workspace / load_workspace（平铺树 + 窗格会话元数据）
+docs/gate3-探针清单.md  # D1–D3、D5–D13 通过；D4（真实窗口 / 控制面联调）待对应平台
 ```
 
 ## 下一步

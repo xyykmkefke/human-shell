@@ -3,7 +3,7 @@
 > 对应：总书 **第五部分 Gate 3** 第 1 项（`human-shell` 可独立验证部分）、**2.4 租约感知 `Cold-Evicted` 内存仲裁与背压**、**2.3 紧急接管浮窗 / 一键派生协同**
 > 前置：Gate 2 第 1 项平台无关核心已落盘（`7619958`）
 > 规则：只写证伪；每条判据 0/1 机器可判。
-> 状态：◑ **平台无关核心通过**（2026-12-28，D1–D3、D5–D12）；真实窗口 / 控制面联调待对应平台　☐ 不通过
+> 状态：◑ **平台无关核心通过**（2026-12-28，D1–D3、D5–D13）；真实窗口 / 控制面联调待对应平台　☐ 不通过
 
 ---
 
@@ -27,17 +27,18 @@
 | D10 | 全键盘平铺键位映射（总书 2.3） | `Keymap` 默认键位（`Ctrl+Shift+H/V` 分割、`Ctrl+Shift+W` 关闭、`Alt+H/J/K/L` 焦点、`Ctrl+Shift+=/-` 比例、`Ctrl+Shift+P` 命令面板、`Ctrl+F` 页内查找）；`ShellSession::apply_action` 驱动分割/关闭/焦点/比例/面板/查找 | ☑ 通过（`shell-app`：`keymap_and_full_keyboard_tiling`） |
 | D11 | 工作区布局持久化（`shell-tiling`） | `Tiling`（`Rect`/`PaneId`/`Axis`/`Node`）可序列化为 JSON 并原样恢复：分割结构、比例、焦点窗格在 `save_json` → `load_json` 往返后保持一致 | ☑ 通过（`shell-tiling`：`workspace_persistence_roundtrip`） |
 | D12 | `ShellSession` ↔ `shell-compositor` 合成面接线 | 开窗格/派生 Agent 分屏/键盘分割时 attach 合成面（`SurfaceSpec` 按窗格尺寸与预算）；关闭窗格/冷驱逐/外部逃生舱时 detach；`present` 插入 GPU Fence 且 `wait_fence` 按序完成（重复等待返回 false）；预算内合成面走 `SurfmanOffscreen`（超预算回退 `HeadlessNoOp` 见 D7） | ☑ 通过（`shell-app`：`shell_session_compositor_surfaces_and_fences`） |
+| D13 | `ShellSession` 工作区保存/恢复（平铺树 + 窗格会话元数据） | `save_workspace` 输出含 `tiling` 与 `panes`（`pane/session_id/url/title/owner`）的 JSON；`load_workspace` 恢复平铺树、窗格元数据与帧调度器，恢复后可继续分割；兼容仅含平铺树的旧格式；非法 JSON 返回 false 且不破坏现有布局 | ☑ 通过（`shell-app`：`shell_session_workspace_save_and_restore`） |
 
-**结论**：◑ 平台无关核心通过（D1–D3、D5–D12）；D4 待对应平台联调　☐ 通过　☐ 不通过
+**结论**：◑ 平台无关核心通过（D1–D3、D5–D13）；D4 待对应平台联调　☐ 通过　☐ 不通过
 
 ---
 
 ## 2. 实测记录（2026-12-28，Windows，`build.bat test --workspace`）
 
 ```text
-shell-app        5 passed  (frame_scheduler_tiered_refresh, keychain_origin_binding,
+shell-app        6 passed  (frame_scheduler_tiered_refresh, keychain_origin_binding,
                             shell_session_wires_handoff_delegate_and_palette, keymap_and_full_keyboard_tiling,
-                            shell_session_compositor_surfaces_and_fences)
+                            shell_session_compositor_surfaces_and_fences, shell_session_workspace_save_and_restore)
 shell-compositor 3 passed  (surface_bytes_match_4k_math, budget_fallback_to_headless_and_cold_evict,
                             gpu_fence_ordering_and_headless_no_submit)
 shell-hud        5 passed  (handoff_dock_takeover_and_external_escape, split_and_delegate_spawns_isolated_agent_session,
@@ -47,10 +48,10 @@ shell-ime        3 passed
 shell-tiling     4 passed  (candidate_rect_zero_offset, three_stage_transform_zero_offset, split_layout_and_close,
                             workspace_persistence_roundtrip)
 shell-widgets    3 passed  (find_in_page_next_prev_wrap, select_popup_navigation, embedder_controls_state_machines)
-合计 23 passed / 0 failed
+合计 24 passed / 0 failed
 ```
 
-**Linux 跨平台复测（WSL2 Ubuntu 24.04，2026-12-28）**：`cargo test --workspace` → 23 passed / 0 failed（与 Windows 一致）。
+**Linux 跨平台复测（WSL2 Ubuntu 24.04，2026-12-28）**：`cargo test --workspace` → 24 passed / 0 failed（与 Windows 一致）。
 
 **落盘代码**：`crates/shell-hud/src/lib.rs`（`HandoffDock` / `SplitDelegate` / `MemoryArbiter` / `EvictedSessionRecord` / `CommandPalette` / `StyleSwitcher` / `TelemetryHud`）、`crates/shell-app/src/lib.rs`（`ShellSession` 无头壳层接线 + 合成面 attach/detach/present/wait_fence）、`crates/shell-compositor/src/lib.rs`（`SurfaceBudget` / `Compositor` / GPU Fence）、`crates/shell-tiling/src/lib.rs`（`Tiling::save_json` / `load_json` 工作区持久化）。
 

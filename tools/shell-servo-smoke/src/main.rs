@@ -237,6 +237,96 @@ fn serve_page(listener: TcpListener) {
     }
 }
 
+struct CompositeTarget {
+    fbo: gl::GLuint,
+    width: i32,
+    height: i32,
+}
+
+impl CompositeTarget {
+    fn new(gl: &Rc<dyn gl::Gl>, width: i32, height: i32) -> Self {
+        let texture = gl.gen_textures(1)[0];
+        gl.bind_texture(gl::TEXTURE_2D, texture);
+        gl.tex_image_2d(
+            gl::TEXTURE_2D,
+            0,
+            gl::RGBA8 as i32,
+            width,
+            height,
+            0,
+            gl::RGBA,
+            gl::UNSIGNED_BYTE,
+            None,
+        );
+        gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as i32);
+        gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as i32);
+        let fbo = gl.gen_framebuffers(1)[0];
+        gl.bind_framebuffer(gl::FRAMEBUFFER, fbo);
+        gl.framebuffer_texture_2d(
+            gl::FRAMEBUFFER,
+            gl::COLOR_ATTACHMENT0,
+            gl::TEXTURE_2D,
+            texture,
+            0,
+        );
+        gl.bind_framebuffer(gl::FRAMEBUFFER, 0);
+        Self {
+            fbo,
+            width,
+            height,
+        }
+    }
+
+    fn composite(&self, gl: &Rc<dyn gl::Gl>, src_fbo: gl::GLuint) -> (usize, usize, usize) {
+        gl.bind_framebuffer(gl::READ_FRAMEBUFFER, src_fbo);
+        gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, self.fbo);
+        gl.blit_framebuffer(
+            0,
+            0,
+            self.width,
+            self.height,
+            0,
+            0,
+            self.width,
+            self.height,
+            gl::COLOR_BUFFER_BIT,
+            gl::NEAREST,
+        );
+        gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo);
+        gl.enable(gl::SCISSOR_TEST);
+        gl.scissor(self.width - 200, 0, 200, self.height);
+        gl.clear_color(0.1, 0.3, 0.9, 1.0);
+        gl.clear(gl::COLOR_BUFFER_BIT);
+        gl.disable(gl::SCISSOR_TEST);
+        let raw = gl.read_pixels(
+            0,
+            0,
+            self.width,
+            self.height,
+            gl::RGBA,
+            gl::UNSIGNED_BYTE,
+        );
+        let mut red = 0usize;
+        let mut overlay = 0usize;
+        for px in raw.chunks_exact(4) {
+            if px[0] > 180 && px[1] < 80 && px[2] < 80 {
+                red += 1;
+            }
+            if px[2] > 180 && px[0] < 80 {
+                overlay += 1;
+            }
+        }
+        gl.bind_framebuffer(gl::FRAMEBUFFER, src_fbo);
+        (raw.len() / 4, red, overlay)
+    }
+}
+
+impl Drop for CompositeTarget {
+    fn drop(&mut self) {
+        // GL objects are released with the surfman context on process exit.
+    }
+}
+
 struct App {
     session: ShellSession,
     pane: Option<shell_tiling::PaneId>,
@@ -245,11 +335,14 @@ struct App {
     servo: Option<servo::Servo>,
     context: Option<Rc<HeadlessTileContext>>,
     delegate: Option<Rc<SmokeDelegate>>,
+    composite: Option<CompositeTarget>,
     frames: u32,
     fences_ok: u32,
+    gl_fences_ok: u32,
     started: Instant,
     exiting: bool,
     last_readback: Option<(usize, usize, usize)>,
+    composite_stats: Option<(usize, usize, usize)>,
     readback_count: u32,
 }
 
@@ -263,11 +356,14 @@ impl App {
             servo: None,
             context: None,
             delegate: None,
+            composite: None,
             frames: 0,
             fences_ok: 0,
+            gl_fences_ok: 0,
             started: Instant::now(),
             exiting: false,
             last_readback: None,
+            composite_stats: None,
             readback_count: 0,
         }
     }
@@ -296,6 +392,8 @@ impl App {
                 return;
             }
         };
+        let gl = context.gleam_gl_api();
+        self.composite = Some(CompositeTarget::new(&gl, 800, 600));
         let mut opts = servo::Opts::default();
         opts.multiprocess = false;
         opts.hard_fail = false;
@@ -339,6 +437,14 @@ impl App {
         }
         if let Some(pane) = self.pane {
             if let Some(fence) = self.session.present(pane) {
+                let gl = context.gleam_gl_api();
+                let sync = gl.fence_sync(gl::SYNC_GPU_COMMANDS_COMPLETE, 0);
+                gl.flush();
+                let status = gl.client_wait_sync(sync, 0, gl::TIMEOUT_IGNORED);
+                gl.delete_sync(sync);
+                if status == gl::ALREADY_SIGNALED || status == gl::CONDITION_SATISFIED {
+                    self.gl_fences_ok += 1;
+                }
                 if self.session.wait_fence(fence) {
                     self.fences_ok += 1;
                 }
@@ -346,6 +452,11 @@ impl App {
         }
         if self.frames % 20 == 0 {
             let _ = context.make_current();
+            let gl = context.gleam_gl_api();
+            if let Some(composite) = &self.composite {
+                let src_fbo = context.current_framebuffer().unwrap_or(0);
+                self.composite_stats = Some(composite.composite(&gl, src_fbo));
+            }
             let rect = DeviceIntRect::new(DeviceIntPoint::zero(), DeviceIntPoint::new(800, 600));
             if let Some(img) = context.read_to_image(rect) {
                 let raw = img.as_raw();
@@ -390,15 +501,20 @@ impl App {
             .as_ref()
             .map(|w| format!("{:?}", w.load_status()))
             .unwrap_or_default();
+        let (comp_pixels, comp_red, comp_overlay) = self.composite_stats.unwrap_or((0, 0, 0));
         println!(
-            "[shell-servo-smoke] frames={} fences_ok={} panes={} active_surfaces={} pixels={} non_blank={} red={} title={:?} load_status={:?}",
+            "[shell-servo-smoke] frames={} fences_ok={} gl_fences_ok={} panes={} active_surfaces={} pixels={} non_blank={} red={} composite_pixels={} composite_red={} composite_overlay={} title={:?} load_status={:?}",
             self.frames,
             self.fences_ok,
+            self.gl_fences_ok,
             self.session.panes.len(),
             self.session.compositor.active_count(),
             pixels,
             non_blank,
             red,
+            comp_pixels,
+            comp_red,
+            comp_overlay,
             title,
             load_status
         );

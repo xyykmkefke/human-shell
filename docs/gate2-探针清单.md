@@ -19,7 +19,7 @@
 | S6 | 逐 `WebView` 帧调度器（分级刷新率） | 聚焦窗格 60fps、可见非聚焦 20fps、隐藏窗格不渲染；切换焦点后节拍随之变化 | ☑ 通过（`shell-app`：`frame_scheduler_tiered_refresh`） |
 | S7 | OS Keychain 来源绑定填充 | 仅当聚焦帧精确 `ImmutableOrigin`（scheme + host + 非默认端口）与凭据绑定来源一致时返回凭据；换端口/换 scheme/子域拒绝 | ☑ 通过（`shell-app`：`keychain_origin_binding`） |
 | S8 | 平台/输入法测试矩阵（macOS 原生拼音、Linux `fcitx5`/`ibus` 三段式坐标零偏移） | 在 macOS 与 Linux 桌面 + 真实输入法下实跑零偏移 | ☐ 待对应平台（本机为 Windows，无法运行 macOS 拼音 / Linux `fcitx5`/`ibus`） |
-| S9 | winit/servo 壳层接线（`shell-app` 事件循环、`shell-compositor` GPU Fence 合成、`shell-hud`） | 真实窗口 + 4 窗格合成 + 覆盖层渲染 | ☑ 通过（本机可验证部分）（`tools/shell-servo-smoke`：winit 0.30 事件循环 + `shell-compositor` 合成面/GPU Fence + 真实 Servo `RenderingContext` 直接接线（`HeadlessTileContext`：surfman Generic + `RenderingContext`），WSL2 Xvfb 实跑 `frames=9700 fences_ok=9700 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=477474`、`title="Shell Servo S9" load_status="Complete"`、`app_exit=0`；Windows 原生（surfman WGL）实跑 `frames=7300 fences_ok=7301 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=478239`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`；真实 GPU 合成（`shell-compositor` 持有真实 surfman 面）与 4 窗格覆盖层渲染未验证） |
+| S9 | winit/servo 壳层接线（`shell-app` 事件循环、`shell-compositor` GPU Fence 合成、`shell-hud`） | 真实窗口 + 4 窗格合成 + 覆盖层渲染 | ☑ 通过（本机可验证部分）（`tools/shell-servo-smoke`：winit 0.30 事件循环 + `shell-compositor` 合成面/GPU Fence + 真实 Servo `RenderingContext` 直接接线（`HeadlessTileContext`：surfman Generic + `RenderingContext`），WSL2 Xvfb 实跑 `frames=9700 fences_ok=9700 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=477474`、`title="Shell Servo S9" load_status="Complete"`、`app_exit=0`；Windows 原生（surfman WGL）实跑 `frames=7300 fences_ok=7301 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=478239`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`（该次为合成 pass 之前的版本）；WSL2 追加真实 GL Fence（`gl.fence_sync`/`gl.client_wait_sync`）与 GPU 合成 pass（`gl.blit_framebuffer` 把 WebView 面合成到纹理 FBO + 覆盖层条，回读 `composite_pixels=480000 composite_red=357474 composite_overlay=120000`、`gl_fences_ok=4500`、`APP_EXIT=0`）；4 窗格覆盖层渲染未验证） |
 
 **结论**：◑ 进行中（S1–S7、S9 本机可验证部分通过；S8 待对应平台）　☐ 通过　☐ 不通过
 
@@ -65,4 +65,17 @@ APP_EXIT=0
 APP_EXIT=0
 ```
 
-**说明**：WSL2 Xvfb 为 llvmpipe 软件 GL，Windows 原生走 surfman WGL（真实 GPU 驱动路径），两端均回读到红色页面像素并干净退出（`APP_EXIT=0`）；真实 GPU 合成（`shell-compositor` 持有真实 surfman 面）与 4 窗格覆盖层渲染未验证。
+**说明**：WSL2 Xvfb 为 llvmpipe 软件 GL，Windows 原生走 surfman WGL（真实 GPU 驱动路径），两端均回读到红色页面像素并干净退出（`APP_EXIT=0`）。
+
+**GPU 合成 pass + 真实 GL Fence（WSL2 Ubuntu 24.04，Xvfb :97，2026-12-28）**
+
+```text
+[shell-servo-smoke] window created id=WindowId(2097154)
+[shell-servo-smoke] readback pixels=480000 non_blank=480000 red=0
+[shell-servo-smoke] readback pixels=480000 non_blank=480000 red=0
+[shell-servo-smoke] readback pixels=480000 non_blank=480000 red=0
+[shell-servo-smoke] frames=4500 fences_ok=4500 gl_fences_ok=4500 panes=2 active_surfaces=1 pixels=480000 non_blank=480000 red=477474 composite_pixels=480000 composite_red=357474 composite_overlay=120000 title="Shell Servo S9" load_status="Complete"
+APP_EXIT=0
+```
+
+**说明**：`shell-servo-smoke` 在每次 `present` 时插入真实 GL Fence（`gl.fence_sync(SYNC_GPU_COMMANDS_COMPLETE)` + `gl.flush()` + `gl.client_wait_sync` + `gl.delete_sync`，`gl_fences_ok=4500` 与 `fences_ok=4500` 一致）；每 20 帧做一次 GPU 合成 pass：`gl.blit_framebuffer` 把 WebView 的 surfman 面（`src_fbo`）合成到纹理 FBO（800×600），再用 scissor clear 叠加右侧 200×600 覆盖层条，回读校验 `composite_pixels=480000`、`composite_red=357474`（左侧 600×600 区域红色像素）、`composite_overlay=120000`（200×600 覆盖层像素）。Windows 原生（surfman WGL）实跑结果对应合成 pass 之前的版本（未在 Windows 重编，避免再次占满 C: 盘）；4 窗格覆盖层渲染未验证。

@@ -1,0 +1,40 @@
+# Gate 3 探针清单（`human-shell` 侧）—— Handoff Dock、Split & Delegate 与租约感知冷驱逐
+
+> 对应：总书 **第五部分 Gate 3** 第 1 项（`human-shell` 可独立验证部分）、**2.4 租约感知 `Cold-Evicted` 内存仲裁与背压**、**2.3 紧急接管浮窗 / 一键派生协同**
+> 前置：Gate 2 第 1 项平台无关核心已落盘（`7619958`）
+> 规则：只写证伪；每条判据 0/1 机器可判。
+> 状态：◑ **平台无关核心通过**（2026-12-28，D1–D3）；真实窗口 / 控制面联调待对应平台　☐ 不通过
+
+---
+
+## 0. 一句话目标
+
+证明或证伪：`Handoff Dock` 接管/外部逃生舱、一键派生后台 Agent 分屏、租约感知的 `Cold-Evicted` 内存仲裁与背压控制的状态机逻辑成立，且不驱逐活跃任务。
+
+## 1. 判据与探针表
+
+| ID | 问的问题 | 0/1 判据 | 当前结果 |
+| --- | --- | --- | --- |
+| D1 | `Handoff Dock` 接管 / 外部逃生舱 | 监听 `Handoff-Suspended` 弹出高亮接管窗格并显示拦截原因；释放后销毁浮窗并发出 `handoff.release`；外部逃生舱发出 `OpenExternalBrowser` 且原 Agent 任务标记 `Blocked-External`（Cookie 不回流） | ☑ 通过（`shell-hud`：`handoff_dock_takeover_and_external_escape`） |
+| D2 | 一键派生协同（Split & Delegate） | 选中文本/链接后派生隔离 `Agent-Owned` 会话（独立 session_id / lease_epoch），在聚焦窗格右侧 50/50 分屏，进度与摘要回传（progress 夹在 0..=1） | ☑ 通过（`shell-hud`：`split_and_delegate_spawns_isolated_agent_session`） |
+| D3 | 租约感知 `Cold-Evicted` 内存仲裁与背压 | 超预算时仅按 LRU 冷驱逐 `Detached-Semantic`/`Frozen-Suspended` 且 `Unowned` 的会话；严禁驱逐 `Attached-Visible`、`Handoff-Suspended`、活跃 `Agent-Owned`；全为活跃任务时返回 `ResourceExhausted` 且不提交驱逐；`EvictedSessionRecord` 序列化 < 1KB；显式 `evict_cold` 可用 | ☑ 通过（`shell-hud`：`lease_aware_cold_eviction_and_backpressure`） |
+| D4 | 真实窗口 / 控制面联调 | `Handoff Dock` 浮窗渲染、`handoff.release` 经控制面下发、派生会话经 `browserd-mcp` 驱动真实 `WebView` | ☐ 待做（需对应平台联调 `servo-core` 控制面与 `shell-compositor`） |
+
+**结论**：◑ 平台无关核心通过（D1–D3）；D4 待对应平台联调　☐ 通过　☐ 不通过
+
+---
+
+## 2. 实测记录（2026-12-28，Windows，`build.bat test --workspace`）
+
+```text
+shell-app     2 passed  (frame_scheduler_tiered_refresh, keychain_origin_binding)
+shell-hud     3 passed  (handoff_dock_takeover_and_external_escape, split_and_delegate_spawns_isolated_agent_session, lease_aware_cold_eviction_and_backpressure)
+shell-ime     3 passed
+shell-tiling  3 passed
+shell-widgets 2 passed
+合计 13 passed / 0 failed
+```
+
+**落盘代码**：`crates/shell-hud/src/lib.rs`（`HandoffDock` / `SplitDelegate` / `MemoryArbiter` / `EvictedSessionRecord`）。
+
+**说明**：本机为 Windows，D4 的真实窗口渲染与控制面联调需要在对应平台（macOS / Linux 桌面）接线 `servo-core` 后补验；本清单只声明平台无关状态机逻辑通过。

@@ -1,0 +1,13 @@
+[package]
+name = "shell-hud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "human-shell · Handoff Dock / Split & Delegate / 租约感知 Cold-Evicted 内存仲裁"
+
+[dependencies]
+shell-tiling = { path = "../shell-tiling" }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

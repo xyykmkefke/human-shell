@@ -1,0 +1,540 @@
+//! shell-hud — Gate 3 协同闭环的平台无关核心（总书 2.2 / 2.4 / Gate 3 第 1 项）：
+//! `Handoff Dock` 接管/外部逃生舱、一键派生协同（Split & Delegate）、
+//! 租约感知的 `Cold-Evicted` 内存仲裁与背压控制。
+
+use serde::{Deserialize, Serialize};
+use shell_tiling::{Axis, PaneId, Tiling};
+
+// ---------------------------------------------------------------------------
+// 租约态（总书 2.4）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseState {
+    HumanOwned,
+    AgentOwned { agent_id: String },
+    HandoffSuspended { reason: String },
+    Unowned,
+}
+
+// ---------------------------------------------------------------------------
+// Handoff Dock：接管浮窗 + 外部逃生舱
+// ---------------------------------------------------------------------------
+
+/// Dock 发出的控制面动作（由壳层转发给 `servo-core` 控制面 / 系统默认浏览器）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DockAction {
+    /// 人类完成接管操作后释放：调用控制面 `handoff.release`。
+    HandoffRelease { session_id: String },
+    /// 外部逃生舱：调用系统默认浏览器打开 URL（外部浏览器 Cookie 不回流）。
+    OpenExternalBrowser { session_id: String, url: String },
+}
+
+/// 一条接管浮窗条目（高亮窗格 + 拦截原因）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DockEntry {
+    pub session_id: String,
+    pub pane: PaneId,
+    pub reason: String,
+    pub url: String,
+    pub highlighted: bool,
+}
+
+/// `Handoff Dock`：监听 `Handoff-Suspended` 事件弹出高亮接管窗格；
+/// 人类释放后销毁浮窗并发出 `handoff.release`；对 Cloudflare 挑战 / 强制 2FA 站点
+/// 提供一键转发至外部系统浏览器的逃生动作，原 Agent 任务标记 `Blocked-External`。
+#[derive(Clone, Debug, Default)]
+pub struct HandoffDock {
+    entries: Vec<DockEntry>,
+    blocked_external: Vec<(String, String)>,
+    actions: Vec<DockAction>,
+}
+
+impl HandoffDock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 监听 `Handoff-Suspended` 事件：弹出高亮接管窗格并显示拦截原因。
+    pub fn on_handoff_suspended(&mut self, session_id: &str, pane: PaneId, reason: &str, url: &str) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.session_id == session_id) {
+            e.pane = pane;
+            e.reason = reason.to_string();
+            e.url = url.to_string();
+            e.highlighted = true;
+            return;
+        }
+        self.entries.push(DockEntry {
+            session_id: session_id.to_string(),
+            pane,
+            reason: reason.to_string(),
+            url: url.to_string(),
+            highlighted: true,
+        });
+    }
+
+    pub fn entries(&self) -> &[DockEntry] {
+        &self.entries
+    }
+
+    /// 人类完成操作按下释放键：销毁浮窗并发出 `handoff.release`。
+    pub fn release(&mut self, session_id: &str) -> Option<DockAction> {
+        let idx = self.entries.iter().position(|e| e.session_id == session_id)?;
+        self.entries.remove(idx);
+        let action = DockAction::HandoffRelease {
+            session_id: session_id.to_string(),
+        };
+        self.actions.push(action.clone());
+        Some(action)
+    }
+
+    /// 外部逃生舱：一键转发至系统默认浏览器；原 Agent 任务标记 `Blocked-External`。
+    pub fn escape_to_external(&mut self, session_id: &str) -> Option<DockAction> {
+        let idx = self.entries.iter().position(|e| e.session_id == session_id)?;
+        let entry = self.entries.remove(idx);
+        self.blocked_external
+            .push((session_id.to_string(), entry.url.clone()));
+        let action = DockAction::OpenExternalBrowser {
+            session_id: session_id.to_string(),
+            url: entry.url,
+        };
+        self.actions.push(action.clone());
+        Some(action)
+    }
+
+    /// 原 Agent 任务是否已被标记为 `Blocked-External`。
+    pub fn is_blocked_external(&self, session_id: &str) -> bool {
+        self.blocked_external.iter().any(|(s, _)| s == session_id)
+    }
+
+    pub fn blocked_external(&self) -> &[(String, String)] {
+        &self.blocked_external
+    }
+
+    pub fn drain_actions(&mut self) -> Vec<DockAction> {
+        std::mem::take(&mut self.actions)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 一键派生协同（Split & Delegate）
+// ---------------------------------------------------------------------------
+
+/// 一个后台派生的隔离 `Agent-Owned` 会话任务。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DelegatedTask {
+    pub session_id: String,
+    pub agent_id: String,
+    pub pane: PaneId,
+    pub source_pane: PaneId,
+    pub selection: String,
+    pub lease_epoch: u64,
+    pub progress: f32,
+    pub summary: Option<String>,
+}
+
+/// `Split & Delegate`：选中页面文本或链接后按下快捷键，在后台派生隔离的
+/// `Agent-Owned` 会话并发检索，并在侧边分屏实时观测进度与摘要回传。
+#[derive(Clone, Debug)]
+pub struct SplitDelegate {
+    tiling: Tiling,
+    next_session: u64,
+    tasks: Vec<DelegatedTask>,
+}
+
+impl SplitDelegate {
+    pub fn new(tiling: Tiling) -> Self {
+        Self {
+            tiling,
+            next_session: 1,
+            tasks: Vec::new(),
+        }
+    }
+
+    /// 在当前聚焦窗格右侧分屏，派生一个新的隔离 `Agent-Owned` 会话。
+    pub fn delegate(&mut self, agent_id: &str, selection: &str) -> DelegatedTask {
+        let source_pane = self.tiling.focused;
+        let pane = self.tiling.split_focused(Axis::Horizontal, 0.5);
+        let session_id = format!("agent-{agent_id}-s{}", self.next_session);
+        self.next_session += 1;
+        let task = DelegatedTask {
+            session_id,
+            agent_id: agent_id.to_string(),
+            pane,
+            source_pane,
+            selection: selection.to_string(),
+            lease_epoch: 1,
+            progress: 0.0,
+            summary: None,
+        };
+        self.tasks.push(task.clone());
+        task
+    }
+
+    /// 进度 / 摘要回传（`progress` 夹在 0.0..=1.0）。
+    pub fn update_progress(&mut self, session_id: &str, progress: f32, summary: Option<&str>) -> bool {
+        let Some(t) = self.tasks.iter_mut().find(|t| t.session_id == session_id) else {
+            return false;
+        };
+        t.progress = progress.clamp(0.0, 1.0);
+        if let Some(s) = summary {
+            t.summary = Some(s.to_string());
+        }
+        true
+    }
+
+    pub fn tasks(&self) -> &[DelegatedTask] {
+        &self.tasks
+    }
+
+    pub fn tiling(&self) -> &Tiling {
+        &self.tiling
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 租约感知的 Cold-Evicted 内存仲裁与背压控制（总书 2.4）
+// ---------------------------------------------------------------------------
+
+/// 渲染态（总书 2.4 四态）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderState {
+    AttachedVisible,
+    DetachedSemantic,
+    FrozenSuspended,
+    ColdEvicted,
+}
+
+/// `Cold-Evicted` 归档态保留的轻量元数据（< 1KB），用于 `servo-core` 原地重建恢复。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvictedSessionRecord {
+    pub session_id: String,
+    pub url: String,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub dpr: f64,
+    pub page_zoom: f64,
+    pub storage_partition: String,
+    pub causal_parent: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionMem {
+    pub session_id: String,
+    pub render: RenderState,
+    pub lease: LeaseState,
+    pub bytes: u64,
+    pub last_used: u64,
+    pub record: EvictedSessionRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArbiterError {
+    /// 全为活跃任务（不可驱逐）时的背压错误。
+    ResourceExhausted {
+        requested: u64,
+        budget: u64,
+        in_use: u64,
+    },
+}
+
+/// 租约感知内存仲裁器：超预算时仅按 LRU 冷驱逐
+/// `Detached-Semantic` / `Frozen-Suspended` 且租约为 `Unowned` 的后台会话；
+/// 严禁驱逐 `Attached-Visible`、`Handoff-Suspended` 与持有活跃 `Agent-Owned` 租约的会话。
+#[derive(Clone, Debug)]
+pub struct MemoryArbiter {
+    budget: u64,
+    sessions: Vec<SessionMem>,
+    tick: u64,
+    evicted: Vec<EvictedSessionRecord>,
+}
+
+impl MemoryArbiter {
+    pub fn new(budget: u64) -> Self {
+        Self {
+            budget,
+            sessions: Vec::new(),
+            tick: 0,
+            evicted: Vec::new(),
+        }
+    }
+
+    pub fn budget(&self) -> u64 {
+        self.budget
+    }
+
+    pub fn in_use(&self) -> u64 {
+        self.sessions.iter().map(|s| s.bytes).sum()
+    }
+
+    pub fn sessions(&self) -> &[SessionMem] {
+        &self.sessions
+    }
+
+    pub fn evicted(&self) -> &[EvictedSessionRecord] {
+        &self.evicted
+    }
+
+    pub fn is_evictable(s: &SessionMem) -> bool {
+        matches!(s.render, RenderState::DetachedSemantic | RenderState::FrozenSuspended)
+            && matches!(s.lease, LeaseState::Unowned)
+    }
+
+    /// 登记一个已存在会话（不触发驱逐）。
+    pub fn add_session(
+        &mut self,
+        record: EvictedSessionRecord,
+        render: RenderState,
+        lease: LeaseState,
+        bytes: u64,
+    ) {
+        self.tick += 1;
+        let last_used = self.tick;
+        self.sessions.push(SessionMem {
+            session_id: record.session_id.clone(),
+            render,
+            lease,
+            bytes,
+            last_used,
+            record,
+        });
+    }
+
+    /// 更新 LRU 时间戳。
+    pub fn touch(&mut self, session_id: &str) {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
+            s.last_used = tick;
+        }
+    }
+
+    pub fn set_render(&mut self, session_id: &str, render: RenderState) {
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
+            s.render = render;
+        }
+    }
+
+    pub fn set_lease(&mut self, session_id: &str, lease: LeaseState) {
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
+            s.lease = lease;
+        }
+    }
+
+    /// 新会话创建请求：超预算时按 LRU 冷驱逐可驱逐会话；仍不足则返回
+    /// `ResourceExhausted` 背压错误（且不提交任何驱逐）。
+    pub fn request_new_session(
+        &mut self,
+        record: EvictedSessionRecord,
+        render: RenderState,
+        lease: LeaseState,
+        bytes: u64,
+    ) -> Result<(), ArbiterError> {
+        let in_use = self.in_use();
+        if in_use + bytes <= self.budget {
+            self.add_session(record, render, lease, bytes);
+            return Ok(());
+        }
+        // 计划：按 LRU 顺序挑选可驱逐会话，先模拟再提交
+        let mut candidates: Vec<(u64, usize)> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| Self::is_evictable(s))
+            .map(|(i, s)| (s.last_used, i))
+            .collect();
+        candidates.sort_by_key(|(t, _)| *t);
+        let mut freed = 0u64;
+        let mut plan: Vec<usize> = Vec::new();
+        for (_, idx) in candidates {
+            if in_use - freed + bytes <= self.budget {
+                break;
+            }
+            freed += self.sessions[idx].bytes;
+            plan.push(idx);
+        }
+        if in_use - freed + bytes > self.budget {
+            return Err(ArbiterError::ResourceExhausted {
+                requested: bytes,
+                budget: self.budget,
+                in_use,
+            });
+        }
+        plan.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in plan {
+            let s = self.sessions.remove(idx);
+            self.evicted.push(s.record);
+        }
+        self.add_session(record, render, lease, bytes);
+        Ok(())
+    }
+
+    /// 显式人工接口 `session.evict_cold`（不经控制面自动仲裁）。
+    pub fn evict_cold(&mut self, session_id: &str) -> Option<EvictedSessionRecord> {
+        let idx = self.sessions.iter().position(|s| s.session_id == session_id)?;
+        let s = self.sessions.remove(idx);
+        self.evicted.push(s.record.clone());
+        Some(s.record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(id: &str) -> EvictedSessionRecord {
+        EvictedSessionRecord {
+            session_id: id.to_string(),
+            url: format!("https://docs.rs/{id}"),
+            scroll_x: 0.0,
+            scroll_y: 120.0,
+            viewport_w: 1280,
+            viewport_h: 800,
+            dpr: 2.0,
+            page_zoom: 1.0,
+            storage_partition: "default".to_string(),
+            causal_parent: Some("n-parent".to_string()),
+        }
+    }
+
+    #[test]
+    fn handoff_dock_takeover_and_external_escape() {
+        let mut dock = HandoffDock::new();
+        dock.on_handoff_suspended(
+            "s1",
+            PaneId(2),
+            "egress: POST to non-whitelisted domain",
+            "https://bank.example/transfer",
+        );
+        assert_eq!(dock.entries().len(), 1);
+        let e = &dock.entries()[0];
+        assert!(e.highlighted);
+        assert_eq!(e.pane, PaneId(2));
+        assert!(e.reason.contains("egress"));
+
+        // 人类完成操作按下释放键：销毁浮窗并发出 handoff.release
+        let act = dock.release("s1").unwrap();
+        assert_eq!(
+            act,
+            DockAction::HandoffRelease {
+                session_id: "s1".to_string()
+            }
+        );
+        assert!(dock.entries().is_empty());
+        assert!(!dock.is_blocked_external("s1"));
+
+        // Cloudflare 挑战 / 强制 2FA：一键外部逃生舱
+        dock.on_handoff_suspended("s2", PaneId(3), "cloudflare challenge", "https://challenge.example/");
+        let act = dock.escape_to_external("s2").unwrap();
+        assert_eq!(
+            act,
+            DockAction::OpenExternalBrowser {
+                session_id: "s2".to_string(),
+                url: "https://challenge.example/".to_string()
+            }
+        );
+        assert!(dock.entries().is_empty());
+        assert!(dock.is_blocked_external("s2"));
+        assert_eq!(
+            dock.blocked_external(),
+            &[("s2".to_string(), "https://challenge.example/".to_string())]
+        );
+        // 未知会话无动作
+        assert!(dock.release("missing").is_none());
+        assert!(dock.escape_to_external("missing").is_none());
+        assert_eq!(dock.drain_actions().len(), 2);
+        assert!(dock.drain_actions().is_empty());
+    }
+
+    #[test]
+    fn split_and_delegate_spawns_isolated_agent_session() {
+        let mut sd = SplitDelegate::new(Tiling::new(PaneId(1)));
+        let task = sd.delegate("a7", "Servo 渲染管线");
+        assert_eq!(task.agent_id, "a7");
+        assert_eq!(task.source_pane, PaneId(1));
+        assert_ne!(task.pane, PaneId(1));
+        assert_eq!(task.lease_epoch, 1);
+        assert_eq!(task.progress, 0.0);
+        assert!(task.session_id.contains("a7"));
+
+        // 侧边分屏：源窗格在左，派生窗格在右，各占一半
+        let panes = sd.tiling().layout(shell_tiling::Rect::new(0.0, 0.0, 1000.0, 800.0));
+        assert_eq!(panes.len(), 2);
+        let src = panes.iter().find(|(id, _)| *id == PaneId(1)).unwrap().1;
+        let new = panes.iter().find(|(id, _)| *id == task.pane).unwrap().1;
+        assert_eq!((src.x, src.w), (0.0, 500.0));
+        assert_eq!((new.x, new.w), (500.0, 500.0));
+
+        // 进度与摘要回传
+        assert!(sd.update_progress(&task.session_id, 0.5, Some("已检索 3 条相关文档")));
+        let t = &sd.tasks()[0];
+        assert_eq!(t.progress, 0.5);
+        assert_eq!(t.summary.as_deref(), Some("已检索 3 条相关文档"));
+        assert!(sd.update_progress(&task.session_id, 2.0, None));
+        assert_eq!(sd.tasks()[0].progress, 1.0);
+        assert!(!sd.update_progress("missing", 0.1, None));
+
+        // 再次派生：独立会话与窗格
+        let task2 = sd.delegate("a7", "https://servo.org/");
+        assert_ne!(task2.session_id, task.session_id);
+        assert_ne!(task2.pane, task.pane);
+        assert_eq!(sd.tiling().layout(shell_tiling::Rect::new(0.0, 0.0, 1000.0, 800.0)).len(), 3);
+    }
+
+    #[test]
+    fn lease_aware_cold_eviction_and_backpressure() {
+        let mut arb = MemoryArbiter::new(1000);
+        arb.add_session(record("s1"), RenderState::AttachedVisible, LeaseState::HumanOwned, 300);
+        arb.add_session(record("s2"), RenderState::DetachedSemantic, LeaseState::Unowned, 300);
+        arb.add_session(record("s3"), RenderState::FrozenSuspended, LeaseState::Unowned, 300);
+        arb.add_session(
+            record("s4"),
+            RenderState::DetachedSemantic,
+            LeaseState::AgentOwned { agent_id: "a7".into() },
+            100,
+        );
+        assert_eq!(arb.in_use(), 1000);
+
+        // 新会话 200B：按 LRU 驱逐 s2（t=2），s1/s4 不可驱逐
+        arb.request_new_session(record("s5"), RenderState::AttachedVisible, LeaseState::HumanOwned, 200)
+            .unwrap();
+        assert_eq!(arb.evicted().len(), 1);
+        assert_eq!(arb.evicted()[0].session_id, "s2");
+        assert!(arb.sessions().iter().all(|s| s.session_id != "s2"));
+        assert!(arb.sessions().iter().any(|s| s.session_id == "s4"));
+        assert_eq!(arb.in_use(), 900);
+
+        // 新会话 500B：仅剩 s3 可驱逐（300B），仍不足 → 背压错误，且不提交驱逐
+        let err = arb
+            .request_new_session(record("s6"), RenderState::AttachedVisible, LeaseState::HumanOwned, 500)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ArbiterError::ResourceExhausted {
+                requested: 500,
+                budget: 1000,
+                in_use: 900
+            }
+        );
+        assert_eq!(arb.evicted().len(), 1);
+        assert!(arb.sessions().iter().any(|s| s.session_id == "s3"));
+
+        // Handoff-Suspended 即使 Unowned 也不可驱逐
+        arb.set_lease("s3", LeaseState::HandoffSuspended { reason: "2fa".into() });
+        assert!(!MemoryArbiter::is_evictable(
+            arb.sessions().iter().find(|s| s.session_id == "s3").unwrap()
+        ));
+
+        // 显式人工接口 session.evict_cold
+        let rec = arb.evict_cold("s1").unwrap();
+        assert_eq!(rec.session_id, "s1");
+        assert_eq!(arb.in_use(), 600);
+        assert_eq!(arb.evicted().len(), 2);
+
+        // 归档记录 < 1KB
+        let bytes = serde_json::to_vec(&rec).unwrap();
+        assert!(bytes.len() < 1024, "record is {} bytes", bytes.len());
+    }
+}

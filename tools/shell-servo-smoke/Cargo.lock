@@ -5404,7 +5404,6 @@ dependencies = [
  "image",
  "ipc-channel",
  "keyboard-types",
- "libc",
  "log",
  "ohos-pasteboard",
  "parking_lot",

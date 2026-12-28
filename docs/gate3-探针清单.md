@@ -3,7 +3,7 @@
 > 对应：总书 **第五部分 Gate 3** 第 1 项（`human-shell` 可独立验证部分）、**2.4 租约感知 `Cold-Evicted` 内存仲裁与背压**、**2.3 紧急接管浮窗 / 一键派生协同**
 > 前置：Gate 2 第 1 项平台无关核心已落盘（`7619958`）
 > 规则：只写证伪；每条判据 0/1 机器可判。
-> 状态：☑ **通过（本机可验证部分）**（2026-12-28，D1–D14）；D4 的 Handoff Dock 浮窗为真实 winit 窗口（未做 GPU 自绘内容），真实 GPU 合成未验证；S9 直接 `RenderingContext` 接线已由 `tools/shell-servo-smoke` 在 WSL2 Xvfb 实跑通过　☐ 不通过
+> 状态：☑ **通过（本机可验证部分）**（2026-12-28，D1–D14）；D4 的 Handoff Dock 浮窗为真实 winit 窗口并用 surfman widget surface + GL 自绘内容（WSL2 Xvfb 与 Windows 原生均回读校验通过），真实 GPU 合成未验证；S9 直接 `RenderingContext` 接线已由 `tools/shell-servo-smoke` 在 WSL2 Xvfb 实跑通过　☐ 不通过
 
 ---
 
@@ -18,7 +18,7 @@
 | D1 | `Handoff Dock` 接管 / 外部逃生舱 | 监听 `Handoff-Suspended` 弹出高亮接管窗格并显示拦截原因；释放后销毁浮窗并发出 `handoff.release`；外部逃生舱发出 `OpenExternalBrowser` 且原 Agent 任务标记 `Blocked-External`（Cookie 不回流） | ☑ 通过（`shell-hud`：`handoff_dock_takeover_and_external_escape`） |
 | D2 | 一键派生协同（Split & Delegate） | 选中文本/链接后派生隔离 `Agent-Owned` 会话（独立 session_id / lease_epoch），在聚焦窗格右侧 50/50 分屏，进度与摘要回传（progress 夹在 0..=1） | ☑ 通过（`shell-hud`：`split_and_delegate_spawns_isolated_agent_session`） |
 | D3 | 租约感知 `Cold-Evicted` 内存仲裁与背压 | 超预算时仅按 LRU 冷驱逐 `Detached-Semantic`/`Frozen-Suspended` 且 `Unowned` 的会话；严禁驱逐 `Attached-Visible`、`Handoff-Suspended`、活跃 `Agent-Owned`；全为活跃任务时返回 `ResourceExhausted` 且不提交驱逐；`EvictedSessionRecord` 序列化 < 1KB；显式 `evict_cold` 可用 | ☑ 通过（`shell-hud`：`lease_aware_cold_eviction_and_backpressure`） |
-| D4 | 真实窗口 / 控制面联调 | `Handoff Dock` 浮窗渲染、`handoff.release` 经控制面下发、派生会话经 `browserd-mcp` 驱动真实 `WebView` | ☑ 通过（`tools/winit-smoke`：WSL2 Xvfb X11 与 Windows 原生窗口均创建真实 winit 0.30 窗口；经 `browserd-mcp` 控制面 `session.create` → `navigate` → `semantic.get_tree` 驱动真实 Servo `WebView`（`load_status=Complete`、13 节点、`password=[REDACTED]`、`leaked=false`）；Agent 会话越域触发 `-32007` → `ShellSession::on_handoff_suspended` 弹出 `Handoff Dock` 真实 winit 浮窗（X11 窗口树可观测 Handoff Dock，Windows 原生窗口创建/关闭）→ 人类释放 `ShellSession::release_handoff` → 经控制面 `handoff.release`（`released=true, was_suspended=true, owner=human`）→ `session.list` 恢复 `Human-Owned`、`handoff_suspended=null`；浮窗为真实窗口但未做 GPU 自绘内容） |
+| D4 | 真实窗口 / 控制面联调 | `Handoff Dock` 浮窗渲染、`handoff.release` 经控制面下发、派生会话经 `browserd-mcp` 驱动真实 `WebView` | ☑ 通过（`tools/winit-smoke`：WSL2 Xvfb X11 与 Windows 原生窗口均创建真实 winit 0.30 窗口；经 `browserd-mcp` 控制面 `session.create` → `navigate` → `semantic.get_tree` 驱动真实 Servo `WebView`（`load_status=Complete`、13 节点、`password=[REDACTED]`、`leaked=false`）；Agent 会话越域触发 `-32007` → `ShellSession::on_handoff_suspended` 弹出 `Handoff Dock` 真实 winit 浮窗（X11 窗口树可观测 Handoff Dock，Windows 原生窗口创建/关闭）→ 人类释放 `ShellSession::release_handoff` → 经控制面 `handoff.release`（`released=true, was_suspended=true, owner=human`）→ `session.list` 恢复 `Human-Owned`、`handoff_suspended=null`；浮窗为真实 winit 窗口并用 surfman widget surface + GL 自绘内容（清屏 + 顶部/左侧高亮条，`gl.read_pixels` 回读校验：WSL2 Xvfb `highlight_pixels=4920 total_pixels=43200`、Windows 原生 `highlight_pixels=7440 total_pixels=97200`，`APP_EXIT=0`）） |
 | D5 | 命令面板模糊检索活跃与冷驱逐会话（总书 2.3） | 大小写不敏感子序列匹配（标题 / URL / session_id），连续命中加分；活跃与 `ColdEvicted` 会话都能被检索；`next`/`prev` 循环回绕；空查询返回全部 | ☑ 通过（`shell-hud`：`command_palette_fuzzy_search_active_and_evicted`） |
 | D6 | 无头壳层会话接线（S9/D4 平台无关部分） | `ShellSession` 把平铺分屏 + 帧调度器 + 命令面板 + `HandoffDock` + `SplitDelegate` + `MemoryArbiter` 串成一个状态机：开窗格/派生 Agent 分屏/挂起接管/释放/外部逃生舱/冷驱逐后隐藏窗格不再参与帧调度 | ☑ 通过（`shell-app`：`shell_session_wires_handoff_delegate_and_palette`） |
 | D7 | 多窗格合成显存预算与 GPU Fence（`shell-compositor`） | 单面字节 = 宽×高×4B/px×缓冲数（4K 单/双 ≈ 33/66MB，4K@2x 单/双 ≈ 132/265MB，默认 4 面 ≈ 1.06GB）；超预算/超活跃数时折叠窗格回退 `HeadlessNoOp`，强制合成窗格返回错误并登记冷驱逐请求；`present` 插入 GPU Fence，`wait_fence` 按序完成；`HeadlessNoOp` 不提交 GPU | ☑ 通过（`shell-compositor`：`surface_bytes_match_4k_math`、`budget_fallback_to_headless_and_cold_evict`、`gpu_fence_ordering_and_headless_no_submit`） |
@@ -30,7 +30,7 @@
 | D13 | `ShellSession` 工作区保存/恢复（平铺树 + 窗格会话元数据） | `save_workspace` 输出含 `tiling` 与 `panes`（`pane/session_id/url/title/owner`）的 JSON；`load_workspace` 恢复平铺树、窗格元数据与帧调度器，恢复后可继续分割；兼容仅含平铺树的旧格式；非法 JSON 返回 false 且不破坏现有布局 | ☑ 通过（`shell-app`：`shell_session_workspace_save_and_restore`） |
 | D14 | winit 0.30 真实窗口事件循环 smoke（S9/D4 部分） | 在 X11（Xvfb）下创建真实窗口；`ModifiersChanged` + `KeyboardInput` 解析 `Ctrl+Shift+H/V/W/P` 并驱动 `ShellSession::apply_action`（分割/关闭/命令面板）；`RedrawRequested` 中 `present` + `wait_fence` 完成 GPU Fence；可选经 `browserd-mcp` 控制面驱动真实 Servo `WebView` 并走 Handoff Dock 闭环；运行结束后打印汇总并正常退出（exit 0） | ☑ 通过（WSL2 Xvfb + xdotool：`frames=3113051 fences_ok=3113051 panes=4 active_surfaces=3`，4 个键位动作全部 `ok=true`，`dock_observed_poll=5 id=2097155`，`app_exit=0`；Windows 原生：`frames=347168 fences_ok=347168`，`dock window created/closed`，`app_exit=0`；MCP 联调：`navigate title="Winit Shell E2E" load_status=Complete`、`semantic.get_tree nodes=13 redacted=true leaked=false heading=true`、`handoff.release released=true was_suspended=true owner=human`、`restored=true`） |
 
-**结论**：☑ **通过（本机可验证部分）**（D1–D14；D4 的 Handoff Dock 浮窗为真实 winit 窗口，未做 GPU 自绘内容；真实 GPU 合成未验证）　☐ 不通过
+**结论**：☑ **通过（本机可验证部分）**（D1–D14；D4 的 Handoff Dock 浮窗为真实 winit 窗口并用 surfman widget surface + GL 自绘内容，WSL2 Xvfb 与 Windows 原生均回读校验通过；真实 GPU 合成未验证）　☐ 不通过
 
 ---
 
@@ -149,4 +149,22 @@ app_exit=0
 APP_EXIT=0
 ```
 
-**说明**：本机为 Windows，D4 的 Handoff Dock 浮窗为真实 winit 窗口（创建/映射/关闭），未做 GPU 自绘内容；真实 GPU 合成未验证。`tools/winit-smoke` 与 `tools/shell-servo-smoke` 均为独立 workspace，不影响主 workspace 的 24 个测试。`tools/shell-servo-smoke` 在壳层进程内直接创建真实 Servo `WebView` 并用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()`，`present` 到 `shell-compositor` 合成面并 `wait_fence` 完成 GPU Fence，回读红色页面像素 `red=477474`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`（无 panic/segfault）。
+**Handoff Dock 自绘内容（surfman widget surface + GL，WSL2 Xvfb :97 与 Windows 原生，2026-12-28）**
+
+```text
+# WSL2 Xvfb :97（surfman x11 后端，360x120）
+[winit-smoke] dock window created id=WindowId(2097155)
+[winit-smoke] dock renderer ready size=360x120
+[winit-smoke] dock renderer frames=1 highlight_pixels=4920 total_pixels=43200
+[winit-smoke] dock window closed
+APP_EXIT=0
+
+# Windows 原生（surfman WGL 后端，540x180）
+[winit-smoke] dock window created id=WindowId(7605268)
+[winit-smoke] dock renderer ready size=540x180
+[winit-smoke] dock renderer frames=1 highlight_pixels=7440 total_pixels=97200
+[winit-smoke] dock window closed
+APP_EXIT=0
+```
+
+**说明**：本机为 Windows，D4 的 Handoff Dock 浮窗为真实 winit 窗口（创建/映射/关闭），并用 surfman widget surface + GL 自绘内容（清屏 + 顶部/左侧高亮条，`gl.read_pixels` 回读校验：WSL2 Xvfb `highlight_pixels=4920 total_pixels=43200`、Windows 原生 `highlight_pixels=7440 total_pixels=97200`，`APP_EXIT=0`）；真实 GPU 合成未验证。`tools/winit-smoke` 与 `tools/shell-servo-smoke` 均为独立 workspace，不影响主 workspace 的 24 个测试。`tools/shell-servo-smoke` 在壳层进程内直接创建真实 Servo `WebView` 并用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()`，`present` 到 `shell-compositor` 合成面并 `wait_fence` 完成 GPU Fence，回读红色页面像素 `red=477474`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`（无 panic/segfault）。

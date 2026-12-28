@@ -8,6 +8,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Window, WindowId};
 
 enum ShellEvent {
@@ -295,12 +297,172 @@ fn run_mcp_smoke(
     summary
 }
 
+#[cfg(target_os = "linux")]
+type DockConnection = surfman::x11::connection::Connection;
+#[cfg(target_os = "linux")]
+type DockDevice = surfman::x11::device::Device;
+#[cfg(target_os = "linux")]
+type DockContext = surfman::x11::context::Context;
+#[cfg(not(target_os = "linux"))]
+type DockConnection = surfman::Connection;
+#[cfg(not(target_os = "linux"))]
+type DockDevice = surfman::Device;
+#[cfg(not(target_os = "linux"))]
+type DockContext = surfman::Context;
+
+struct DockRenderer {
+    device: DockDevice,
+    context: DockContext,
+    gl: Rc<dyn gleam::gl::Gl>,
+    width: i32,
+    height: i32,
+    frames: u32,
+    highlight_pixels: usize,
+    total_pixels: usize,
+}
+
+impl DockRenderer {
+    fn new(window: &Window) -> Result<Self, String> {
+        let connection = DockConnection::new().map_err(|e| format!("{e:?}"))?;
+        let adapter = connection
+            .create_low_power_adapter()
+            .map_err(|e| format!("{e:?}"))?;
+        let device = connection
+            .create_device(&adapter)
+            .map_err(|e| format!("{e:?}"))?;
+        let gl_api = connection.gl_api();
+        let version = match gl_api {
+            surfman::GLApi::GLES => surfman::GLVersion { major: 3, minor: 0 },
+            surfman::GLApi::GL => surfman::GLVersion { major: 3, minor: 2 },
+        };
+        let descriptor = device
+            .create_context_descriptor(&surfman::ContextAttributes {
+                flags: surfman::ContextAttributeFlags::ALPHA,
+                version,
+            })
+            .map_err(|e| format!("{e:?}"))?;
+        let mut context = device
+            .create_context(&descriptor, None)
+            .map_err(|e| format!("{e:?}"))?;
+        let size = window.inner_size();
+        let (width, height) = (size.width.max(1) as i32, size.height.max(1) as i32);
+        let handle = match window.window_handle() {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = device.destroy_context(&mut context);
+                return Err(format!("window_handle: {e:?}"));
+            }
+        };
+        let native_widget = match connection.create_native_widget_from_window_handle(
+            handle,
+            euclid::default::Size2D::new(width, height),
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = device.destroy_context(&mut context);
+                return Err(format!("native_widget: {e:?}"));
+            }
+        };
+        let surface = match device.create_surface(
+            &context,
+            surfman::SurfaceAccess::GPUOnly,
+            surfman::SurfaceType::Widget { native_widget },
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = device.destroy_context(&mut context);
+                return Err(format!("create_surface: {e:?}"));
+            }
+        };
+        if let Err((e, mut surface)) = device.bind_surface_to_context(&mut context, surface) {
+            let _ = device.destroy_surface(&mut context, &mut surface);
+            let _ = device.destroy_context(&mut context);
+            return Err(format!("bind_surface_to_context: {e:?}"));
+        }
+        if let Err(e) = device.make_context_current(&context) {
+            if let Ok(Some(mut surface)) = device.unbind_surface_from_context(&mut context) {
+                let _ = device.destroy_surface(&mut context, &mut surface);
+            }
+            let _ = device.destroy_context(&mut context);
+            return Err(format!("make_context_current: {e:?}"));
+        }
+        let gl: Rc<dyn gleam::gl::Gl> = match gl_api {
+            surfman::GLApi::GL => unsafe {
+                gleam::gl::GlFns::load_with(|name| device.get_proc_address(&context, name))
+            },
+            surfman::GLApi::GLES => unsafe {
+                gleam::gl::GlesFns::load_with(|name| device.get_proc_address(&context, name))
+            },
+        };
+        Ok(Self {
+            device,
+            context,
+            gl,
+            width,
+            height,
+            frames: 0,
+            highlight_pixels: 0,
+            total_pixels: 0,
+        })
+    }
+
+    fn draw(&mut self) {
+        if self.frames > 0 {
+            return;
+        }
+        let gl = &self.gl;
+        gl.viewport(0, 0, self.width, self.height);
+        gl.clear_color(0.07, 0.08, 0.11, 1.0);
+        gl.clear(gleam::gl::COLOR_BUFFER_BIT);
+        gl.enable(gleam::gl::SCISSOR_TEST);
+        gl.scissor(0, self.height - 10, self.width, 10);
+        gl.clear_color(1.0, 0.72, 0.16, 1.0);
+        gl.clear(gleam::gl::COLOR_BUFFER_BIT);
+        gl.scissor(0, 0, 12, self.height);
+        gl.clear(gleam::gl::COLOR_BUFFER_BIT);
+        gl.disable(gleam::gl::SCISSOR_TEST);
+        self.readback();
+        self.frames += 1;
+        let _ = self.device.present_bound_surface(&mut self.context);
+    }
+
+    fn readback(&mut self) {
+        let raw = self.gl.read_pixels(
+            0,
+            0,
+            self.width,
+            self.height,
+            gleam::gl::RGBA,
+            gleam::gl::UNSIGNED_BYTE,
+        );
+        let mut highlight = 0usize;
+        for px in raw.chunks_exact(4) {
+            if px[0] > 200 && px[1] > 150 && px[2] < 100 {
+                highlight += 1;
+            }
+        }
+        self.highlight_pixels = highlight;
+        self.total_pixels = raw.len() / 4;
+    }
+}
+
+impl Drop for DockRenderer {
+    fn drop(&mut self) {
+        let _ = self.device.make_context_current(&self.context);
+        if let Ok(Some(mut surface)) = self.device.unbind_surface_from_context(&mut self.context) {
+            let _ = self.device.destroy_surface(&mut self.context, &mut surface);
+        }
+        let _ = self.device.destroy_context(&mut self.context);
+    }
+}
+
 struct App {
     session: ShellSession,
     keymap: Keymap,
     window: Option<Window>,
     main_window_id: Option<WindowId>,
     dock_window: Option<Window>,
+    dock_renderer: Option<DockRenderer>,
     dock_session: Option<String>,
     dock_release_at: Option<Instant>,
     modifiers: ModifiersState,
@@ -349,6 +511,7 @@ impl App {
             window: None,
             main_window_id: None,
             dock_window: None,
+            dock_renderer: None,
             dock_session: None,
             dock_release_at: None,
             modifiers: ModifiersState::empty(),
@@ -410,6 +573,17 @@ impl App {
                     match event_loop.create_window(attrs) {
                         Ok(w) => {
                             println!("[winit-smoke] dock window created id={:?}", w.id());
+                            match DockRenderer::new(&w) {
+                                Ok(mut r) => {
+                                    println!(
+                                        "[winit-smoke] dock renderer ready size={}x{}",
+                                        r.width, r.height
+                                    );
+                                    r.draw();
+                                    self.dock_renderer = Some(r);
+                                }
+                                Err(e) => eprintln!("[winit-smoke] dock renderer failed: {e}"),
+                            }
                             self.dock_window = Some(w);
                         }
                         Err(e) => eprintln!("[winit-smoke] dock window failed: {e}"),
@@ -440,6 +614,13 @@ impl App {
             if let Some(tx) = &self.release_tx {
                 let _ = tx.send(());
             }
+        }
+        if let Some(r) = self.dock_renderer.take() {
+            println!(
+                "[winit-smoke] dock renderer frames={} highlight_pixels={} total_pixels={}",
+                r.frames, r.highlight_pixels, r.total_pixels
+            );
+            drop(r);
         }
         if let Some(w) = self.dock_window.take() {
             drop(w);
@@ -492,6 +673,14 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if Some(id) == self.dock_window.as_ref().map(|w| w.id()) {
+            if let WindowEvent::RedrawRequested = event {
+                if let Some(r) = self.dock_renderer.as_mut() {
+                    r.draw();
+                }
+            }
+            return;
+        }
         if Some(id) != self.main_window_id {
             return;
         }
@@ -551,6 +740,9 @@ impl ApplicationHandler for App {
         self.drain_events(event_loop);
         self.tick_dock_release();
         if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+        if let Some(w) = &self.dock_window {
             w.request_redraw();
         }
         if self.started.elapsed() >= self.exit_after && self.frames >= 5 {

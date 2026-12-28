@@ -11,3 +11,6 @@ shell-app = { path = "../../crates/shell-app" }
 shell-tiling = { path = "../../crates/shell-tiling" }
 shell-compositor = { path = "../../crates/shell-compositor" }
 serde_json = "1"
+surfman = { version = "0.14", features = ["sm-x11"] }
+gleam = "0.15"
+euclid = "0.22"

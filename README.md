@@ -41,13 +41,13 @@ crates/shell-app       # ShellSession 无头壳层接线（平铺 + 帧调度 + 
 crates/shell-compositor # SurfaceBudget（4K@2x 显存预算）/ HeadlessNoOp 回退 / 冷驱逐请求 / GPU Fence 排序
 crates/shell-tiling    # Tiling::save_json / load_json 工作区布局持久化
 crates/shell-app       # ShellSession::save_workspace / load_workspace（平铺树 + 窗格会话元数据）
-docs/gate3-探针清单.md  # D1–D14 通过（本机可验证部分）；D4 浮窗未做 GPU 自绘内容、真实 GPU 合成未验证
+docs/gate3-探针清单.md  # D1–D14 通过（本机可验证部分）；D4 浮窗用 surfman widget surface + GL 自绘内容（WSL2/Windows 回读校验通过），真实 GPU 合成未验证
 ```
 
 ## 下一步
 
 1. **Gate 2 第 1 项收口**：在 macOS / Linux 桌面 + 真实输入法下跑 S8 矩阵；在带 GPU 的桌面环境验证真实 GPU 合成与 4 窗格覆盖层渲染（S9 直接 `RenderingContext` 接线已由 `tools/shell-servo-smoke` 在 WSL2 Xvfb 实跑通过）。
-2. **Gate 3 收口**：在带 GPU 的桌面环境验证 `Handoff Dock` 自绘内容与真实 GPU 合成（D4 真实窗口与控制面闭环已由 `tools/winit-smoke` 在 WSL2 Xvfb 与 Windows 原生实跑通过）。
+2. **Gate 3 收口**：在带 GPU 的桌面环境验证真实 GPU 合成（D4 真实窗口、控制面闭环与 `Handoff Dock` 自绘内容已由 `tools/winit-smoke` 在 WSL2 Xvfb 与 Windows 原生实跑通过）。
 
 > 注意：上游 0.9 无下载子系统、无 find-in-page API（见立项书 2.3），两项是 fork 新增工作项。
 

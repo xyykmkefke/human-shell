@@ -476,6 +476,11 @@ struct App {
     release_tx: Option<Sender<()>>,
     mcp: Option<JoinHandle<String>>,
     mcp_summary: Option<String>,
+    ime_mode: bool,
+    ime_preedit: u32,
+    ime_commit: u32,
+    ime_last_preedit: String,
+    ime_last_commit: String,
 }
 
 impl App {
@@ -500,7 +505,10 @@ impl App {
             }
             _ => (None, None, None),
         };
-        let exit_after = if mcp.is_some() {
+        let ime_mode = std::env::var("WINIT_SMOKE_IME").is_ok();
+        let exit_after = if ime_mode {
+            Duration::from_secs(10)
+        } else if mcp.is_some() {
             Duration::from_secs(15)
         } else {
             Duration::from_secs(4)
@@ -525,6 +533,11 @@ impl App {
             release_tx,
             mcp,
             mcp_summary: None,
+            ime_mode,
+            ime_preedit: 0,
+            ime_commit: 0,
+            ime_last_preedit: String::new(),
+            ime_last_commit: String::new(),
         }
     }
 
@@ -648,6 +661,12 @@ impl App {
         if let Some(summary) = &self.mcp_summary {
             println!("[winit-smoke] mcp summary: {summary}");
         }
+        if self.ime_mode {
+            println!(
+                "[winit-smoke] ime summary preedit_count={} commit_count={} last_preedit={:?} last_commit={:?}",
+                self.ime_preedit, self.ime_commit, self.ime_last_preedit, self.ime_last_commit
+            );
+        }
         event_loop.exit();
     }
 }
@@ -661,6 +680,14 @@ impl ApplicationHandler for App {
             match event_loop.create_window(attrs) {
                 Ok(w) => {
                     println!("[winit-smoke] window created id={:?}", w.id());
+                    if self.ime_mode {
+                        w.set_ime_allowed(true);
+                        w.set_ime_cursor_area(
+                            LogicalPosition::new(100.0, 100.0),
+                            LogicalSize::new(2.0, 20.0),
+                        );
+                        println!("[winit-smoke] ime enabled cursor_area=(100,100)");
+                    }
                     self.main_window_id = Some(w.id());
                     self.window = Some(w);
                 }
@@ -687,6 +714,20 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::Ime(ime) => match ime {
+                winit::event::Ime::Enabled => println!("[winit-smoke] ime event=Enabled"),
+                winit::event::Ime::Disabled => println!("[winit-smoke] ime event=Disabled"),
+                winit::event::Ime::Preedit(text, cursor) => {
+                    self.ime_preedit += 1;
+                    self.ime_last_preedit = text.clone();
+                    println!("[winit-smoke] ime preedit={text:?} cursor={cursor:?}");
+                }
+                winit::event::Ime::Commit(text) => {
+                    self.ime_commit += 1;
+                    self.ime_last_commit = text.clone();
+                    println!("[winit-smoke] ime commit={text:?}");
+                }
+            },
             WindowEvent::Resized(size) => {
                 self.session.window =
                     Rect::new(0.0, 0.0, size.width as f64, size.height as f64);

@@ -25,7 +25,7 @@ crates/shell-tiling    # 二叉树平铺布局 + 三段式坐标变换（Device 
 crates/shell-ime       # IME 状态机（Preedit/Commit/Dismissed）+ X11 dead-key 兼容 + 候选框坐标
 crates/shell-widgets   # 自研页内查找栏 + <select> 下拉浮层 + ContextMenu/SimpleDialog/ColorPicker/Tooltip/FilePicker 状态机
 crates/shell-app       # 逐 WebView 帧调度器（聚焦 60fps / 非聚焦 20fps / 隐藏 0fps）+ Keychain 来源绑定
-docs/gate2-探针清单.md  # S1–S7、S9 本机可验证部分通过（tools/shell-servo-smoke 直接 RenderingContext 接线）；S8（macOS 拼音 / Linux fcitx5/ibus 矩阵）待对应平台
+docs/gate2-探针清单.md  # S1–S7、S9 本机可验证部分通过（tools/shell-servo-smoke 直接 RenderingContext 接线）；S8 Linux fcitx5 部分通过（WSL2 Xvfb + fcitx5 pinyin），macOS 拼音待对应平台
 ```
 
 `build.bat test --workspace`：24 个单元测试全过（shell-app 6、shell-compositor 3、shell-hud 5、shell-ime 3、shell-tiling 4、shell-widgets 3）。

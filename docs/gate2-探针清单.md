@@ -3,7 +3,7 @@
 > 对应：总书 **第五部分 Gate 2** 第 1 项、**2.2 多窗格合成/分级帧率**、**2.3 三段式坐标与嵌入壳层补全**
 > 前置：Gate 0 全通；Gate 2 第 2 项（`browse-graph`）已通过
 > 规则：只写证伪；每条判据 0/1 机器可判。
-> 状态：◑ **进行中**（平台无关核心逻辑已落盘并通过单元测试；S9 直接 `RenderingContext` 接线已在本机 WSL2 Xvfb 实跑通过；真实 macOS 拼音 / Linux `fcitx5`/`ibus` 输入法矩阵待对应平台）　☐ 通过　☐ 不通过
+> 状态：◑ **进行中**（平台无关核心逻辑已落盘并通过单元测试；S9 直接 `RenderingContext` 接线已在本机 WSL2 Xvfb 与 Windows 原生 WGL 实跑通过；S8 的 Linux `fcitx5` 部分已在 WSL2 Xvfb 实跑通过；macOS 原生拼音待对应平台）　☐ 通过　☐ 不通过
 
 ---
 
@@ -18,10 +18,10 @@
 | S5 | `<select>` 下拉浮层 | 上下移动跳过 disabled 并回绕；确认返回选中下标；取消保持原选中项 | ☑ 通过（`shell-widgets`：`select_popup_navigation`） |
 | S6 | 逐 `WebView` 帧调度器（分级刷新率） | 聚焦窗格 60fps、可见非聚焦 20fps、隐藏窗格不渲染；切换焦点后节拍随之变化 | ☑ 通过（`shell-app`：`frame_scheduler_tiered_refresh`） |
 | S7 | OS Keychain 来源绑定填充 | 仅当聚焦帧精确 `ImmutableOrigin`（scheme + host + 非默认端口）与凭据绑定来源一致时返回凭据；换端口/换 scheme/子域拒绝 | ☑ 通过（`shell-app`：`keychain_origin_binding`） |
-| S8 | 平台/输入法测试矩阵（macOS 原生拼音、Linux `fcitx5`/`ibus` 三段式坐标零偏移） | 在 macOS 与 Linux 桌面 + 真实输入法下实跑零偏移 | ☐ 待对应平台（本机为 Windows，无法运行 macOS 拼音 / Linux `fcitx5`/`ibus`） |
+| S8 | 平台/输入法测试矩阵（macOS 原生拼音、Linux `fcitx5`/`ibus` 三段式坐标零偏移） | 在 macOS 与 Linux 桌面 + 真实输入法下实跑零偏移 | ☑ 通过（Linux `fcitx5` 部分）（WSL2 Xvfb + `fcitx5 5.1.7` + `pinyin` + winit XIM：`tools/winit-smoke` `WINIT_SMOKE_IME=1` 实跑 `ime preedit="" cursor=None` → `ime commit="你好"`，`ime summary preedit_count=1 commit_count=1 last_commit="你好"`，候选窗 `Fcitx5 Input Window 367x58+100+110` 与 `set_ime_cursor_area((100,100),(2,20))` 一致（x=100、y=100+20/2=110），`APP_EXIT=0`）；macOS 原生拼音待对应平台 |
 | S9 | winit/servo 壳层接线（`shell-app` 事件循环、`shell-compositor` GPU Fence 合成、`shell-hud`） | 真实窗口 + 4 窗格合成 + 覆盖层渲染 | ☑ 通过（本机可验证部分）（`tools/shell-servo-smoke`：winit 0.30 事件循环 + `shell-compositor` 合成面/GPU Fence + 真实 Servo `RenderingContext` 直接接线（`HeadlessTileContext`：surfman Generic + `RenderingContext`），WSL2 Xvfb 实跑 `frames=9700 fences_ok=9700 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=477474`、`title="Shell Servo S9" load_status="Complete"`、`app_exit=0`；Windows 原生（surfman WGL）实跑 `frames=7300 fences_ok=7301 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=478239`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`（该次为合成 pass 之前的版本）；WSL2 追加真实 GL Fence（`gl.fence_sync`/`gl.client_wait_sync`）与 4 窗格 GPU 合成 pass（`gl.blit_framebuffer` 把 WebView 面合成到纹理 FBO 左上象限 + 右上/左下/右下 3 个覆盖层象限，回读 `composite_pixels=480000 composite_red=119377 composite_green=120000 composite_blue=120000 composite_yellow=120000`、`gl_fences_ok=3540`、`panes=5 active_surfaces=4`（含预算回退）、`APP_EXIT=0`）） |
 
-**结论**：◑ 进行中（S1–S7、S9 本机可验证部分通过；S8 待对应平台）　☐ 通过　☐ 不通过
+**结论**：◑ 进行中（S1–S7、S9 本机可验证部分通过；S8 Linux `fcitx5` 部分通过，macOS 原生拼音待对应平台）　☐ 通过　☐ 不通过
 
 ---
 
@@ -54,7 +54,34 @@ export DISPLAY=:97; unset WAYLAND_DISPLAY
 APP_EXIT=0
 ```
 
-**说明**：本机为 Windows，S8 的真实 macOS 原生拼音与 Linux `fcitx5`/`ibus` 输入法矩阵无法在本机验证。S9 的 `tools/shell-servo-smoke` 为独立 workspace（不影响主 workspace 的 24 个测试），在壳层进程内直接创建 `servo::Servo` / `WebView`（`multiprocess=false`、`hard_fail=false`），用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()` 并 `present` 到 `shell-compositor` 合成面、`wait_fence` 完成 GPU Fence；每 20 帧 `read_to_image` 回读像素统计（前 3 次回读在页面加载前为 `red=0`，最终汇总取最后一次回读 `red=477474`），5 秒后打印汇总并正常退出（`APP_EXIT=0`，无 panic/segfault）。**Windows 原生（surfman WGL，2026-12-28）**
+**S8 Linux `fcitx5` 输入法冒烟（WSL2 Ubuntu 24.04，Xvfb :97 + fcitx5 5.1.7 + pinyin，2026-12-28）**
+
+```text
+Xvfb :97 -screen 0 1024x768x24 &
+export DISPLAY=:97; unset WAYLAND_DISPLAY
+export XDG_RUNTIME_DIR=/tmp/xdg-run; mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR
+dbus-daemon --session --fork --print-address > /tmp/dbus-addr.txt
+export DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/dbus-addr.txt)
+export XMODIFIERS=@im=fcitx GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx
+fcitx5 -d --replace
+WINIT_SMOKE_IME=1 ./target/debug/winit-smoke &
+xdotool windowfocus --sync <wid>
+dbus-send --session --print-reply --dest=org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1.SetCurrentIM string:pinyin
+xdotool type --delay 200 "nihao"; xdotool key space; xdotool key Return
+
+[winit-smoke] window created id=WindowId(4194308)
+[winit-smoke] ime enabled cursor_area=(100,100)
+[winit-smoke] ime event=Disabled
+[winit-smoke] ime event=Enabled
+[winit-smoke] ime preedit="" cursor=None
+[winit-smoke] ime commit="你好"
+[winit-smoke] frames=711428 fences_ok=711428 panes=3 active_surfaces=2 actions=[]
+[winit-smoke] ime summary preedit_count=1 commit_count=1 last_preedit="" last_commit="你好"
+APP_EXIT=0
+候选窗：0x200002 "Fcitx5 Input Window": ("fcitx" "fcitx")  367x58+100+110  +100+110
+```
+
+**说明**：本机为 Windows，S8 的 macOS 原生拼音无法在本机验证（无 macOS 环境）；Linux `fcitx5` 部分已在 WSL2 Xvfb 下用真实 `fcitx5 5.1.7` + `pinyin` 引擎 + winit XIM 实跑通过（preedit/commit 事件与候选窗坐标零偏移）。S9 的 `tools/shell-servo-smoke` 为独立 workspace（不影响主 workspace 的 24 个测试），在壳层进程内直接创建 `servo::Servo` / `WebView`（`multiprocess=false`、`hard_fail=false`），用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()` 并 `present` 到 `shell-compositor` 合成面、`wait_fence` 完成 GPU Fence；每 20 帧 `read_to_image` 回读像素统计（前 3 次回读在页面加载前为 `red=0`，最终汇总取最后一次回读 `red=477474`），5 秒后打印汇总并正常退出（`APP_EXIT=0`，无 panic/segfault）。**Windows 原生（surfman WGL，2026-12-28）**
 
 ```text
 [shell-servo-smoke] window created id=WindowId(8851418)

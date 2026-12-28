@@ -1,0 +1,12 @@
+[package]
+name = "winit-smoke"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+winit = "0.30"
+shell-app = { path = "../../crates/shell-app" }
+shell-tiling = { path = "../../crates/shell-tiling" }
+shell-compositor = { path = "../../crates/shell-compositor" }

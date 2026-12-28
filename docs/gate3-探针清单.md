@@ -3,7 +3,7 @@
 > 对应：总书 **第五部分 Gate 3** 第 1 项（`human-shell` 可独立验证部分）、**2.4 租约感知 `Cold-Evicted` 内存仲裁与背压**、**2.3 紧急接管浮窗 / 一键派生协同**
 > 前置：Gate 2 第 1 项平台无关核心已落盘（`7619958`）
 > 规则：只写证伪；每条判据 0/1 机器可判。
-> 状态：◑ **平台无关核心通过**（2026-12-28，D1–D3、D5–D13）；真实窗口 / 控制面联调待对应平台　☐ 不通过
+> 状态：◑ **平台无关核心通过 + X11 真实窗口事件循环 smoke**（2026-12-28，D1–D3、D5–D14）；D4 的 Handoff Dock 渲染与 `servo-core` 控制面联调待对应平台　☐ 不通过
 
 ---
 
@@ -18,7 +18,7 @@
 | D1 | `Handoff Dock` 接管 / 外部逃生舱 | 监听 `Handoff-Suspended` 弹出高亮接管窗格并显示拦截原因；释放后销毁浮窗并发出 `handoff.release`；外部逃生舱发出 `OpenExternalBrowser` 且原 Agent 任务标记 `Blocked-External`（Cookie 不回流） | ☑ 通过（`shell-hud`：`handoff_dock_takeover_and_external_escape`） |
 | D2 | 一键派生协同（Split & Delegate） | 选中文本/链接后派生隔离 `Agent-Owned` 会话（独立 session_id / lease_epoch），在聚焦窗格右侧 50/50 分屏，进度与摘要回传（progress 夹在 0..=1） | ☑ 通过（`shell-hud`：`split_and_delegate_spawns_isolated_agent_session`） |
 | D3 | 租约感知 `Cold-Evicted` 内存仲裁与背压 | 超预算时仅按 LRU 冷驱逐 `Detached-Semantic`/`Frozen-Suspended` 且 `Unowned` 的会话；严禁驱逐 `Attached-Visible`、`Handoff-Suspended`、活跃 `Agent-Owned`；全为活跃任务时返回 `ResourceExhausted` 且不提交驱逐；`EvictedSessionRecord` 序列化 < 1KB；显式 `evict_cold` 可用 | ☑ 通过（`shell-hud`：`lease_aware_cold_eviction_and_backpressure`） |
-| D4 | 真实窗口 / 控制面联调 | `Handoff Dock` 浮窗渲染、`handoff.release` 经控制面下发、派生会话经 `browserd-mcp` 驱动真实 `WebView` | ☐ 待做（需对应平台联调 `servo-core` 控制面与 `shell-compositor`） |
+| D4 | 真实窗口 / 控制面联调 | `Handoff Dock` 浮窗渲染、`handoff.release` 经控制面下发、派生会话经 `browserd-mcp` 驱动真实 `WebView` | ◑ 部分通过（`tools/winit-smoke` 在 WSL2 Xvfb X11 下创建真实 winit 0.30 窗口、经 xdotool 注入真实 X11 键事件驱动 `ShellSession` 分割/关闭/命令面板并完成合成面 `present`/`wait_fence`；`Handoff Dock` 浮窗渲染与 `servo-core` 控制面/`WebView` 联调仍待做） |
 | D5 | 命令面板模糊检索活跃与冷驱逐会话（总书 2.3） | 大小写不敏感子序列匹配（标题 / URL / session_id），连续命中加分；活跃与 `ColdEvicted` 会话都能被检索；`next`/`prev` 循环回绕；空查询返回全部 | ☑ 通过（`shell-hud`：`command_palette_fuzzy_search_active_and_evicted`） |
 | D6 | 无头壳层会话接线（S9/D4 平台无关部分） | `ShellSession` 把平铺分屏 + 帧调度器 + 命令面板 + `HandoffDock` + `SplitDelegate` + `MemoryArbiter` 串成一个状态机：开窗格/派生 Agent 分屏/挂起接管/释放/外部逃生舱/冷驱逐后隐藏窗格不再参与帧调度 | ☑ 通过（`shell-app`：`shell_session_wires_handoff_delegate_and_palette`） |
 | D7 | 多窗格合成显存预算与 GPU Fence（`shell-compositor`） | 单面字节 = 宽×高×4B/px×缓冲数（4K 单/双 ≈ 33/66MB，4K@2x 单/双 ≈ 132/265MB，默认 4 面 ≈ 1.06GB）；超预算/超活跃数时折叠窗格回退 `HeadlessNoOp`，强制合成窗格返回错误并登记冷驱逐请求；`present` 插入 GPU Fence，`wait_fence` 按序完成；`HeadlessNoOp` 不提交 GPU | ☑ 通过（`shell-compositor`：`surface_bytes_match_4k_math`、`budget_fallback_to_headless_and_cold_evict`、`gpu_fence_ordering_and_headless_no_submit`） |
@@ -28,8 +28,9 @@
 | D11 | 工作区布局持久化（`shell-tiling`） | `Tiling`（`Rect`/`PaneId`/`Axis`/`Node`）可序列化为 JSON 并原样恢复：分割结构、比例、焦点窗格在 `save_json` → `load_json` 往返后保持一致 | ☑ 通过（`shell-tiling`：`workspace_persistence_roundtrip`） |
 | D12 | `ShellSession` ↔ `shell-compositor` 合成面接线 | 开窗格/派生 Agent 分屏/键盘分割时 attach 合成面（`SurfaceSpec` 按窗格尺寸与预算）；关闭窗格/冷驱逐/外部逃生舱时 detach；`present` 插入 GPU Fence 且 `wait_fence` 按序完成（重复等待返回 false）；预算内合成面走 `SurfmanOffscreen`（超预算回退 `HeadlessNoOp` 见 D7） | ☑ 通过（`shell-app`：`shell_session_compositor_surfaces_and_fences`） |
 | D13 | `ShellSession` 工作区保存/恢复（平铺树 + 窗格会话元数据） | `save_workspace` 输出含 `tiling` 与 `panes`（`pane/session_id/url/title/owner`）的 JSON；`load_workspace` 恢复平铺树、窗格元数据与帧调度器，恢复后可继续分割；兼容仅含平铺树的旧格式；非法 JSON 返回 false 且不破坏现有布局 | ☑ 通过（`shell-app`：`shell_session_workspace_save_and_restore`） |
+| D14 | winit 0.30 真实窗口事件循环 smoke（S9/D4 部分） | 在 X11（Xvfb）下创建真实窗口；`ModifiersChanged` + `KeyboardInput` 解析 `Ctrl+Shift+H/V/W/P` 并驱动 `ShellSession::apply_action`（分割/关闭/命令面板）；`RedrawRequested` 中 `present` + `wait_fence` 完成 GPU Fence；运行 4 秒后打印汇总并正常退出（exit 0） | ☑ 通过（WSL2 Xvfb + xdotool 实跑：`frames=563863 fences_ok=563863 panes=3 active_surfaces=2`，4 个键位动作全部 `ok=true`，`app_exit=0`） |
 
-**结论**：◑ 平台无关核心通过（D1–D3、D5–D13）；D4 待对应平台联调　☐ 通过　☐ 不通过
+**结论**：◑ 平台无关核心通过（D1–D3、D5–D14）；D4 部分通过（X11 真实窗口事件循环 smoke 已跑通，Handoff Dock 渲染与 `servo-core` 控制面/`WebView` 联调待做）　☐ 通过　☐ 不通过
 
 ---
 
@@ -55,4 +56,23 @@ shell-widgets    3 passed  (find_in_page_next_prev_wrap, select_popup_navigation
 
 **落盘代码**：`crates/shell-hud/src/lib.rs`（`HandoffDock` / `SplitDelegate` / `MemoryArbiter` / `EvictedSessionRecord` / `CommandPalette` / `StyleSwitcher` / `TelemetryHud`）、`crates/shell-app/src/lib.rs`（`ShellSession` 无头壳层接线 + 合成面 attach/detach/present/wait_fence）、`crates/shell-compositor/src/lib.rs`（`SurfaceBudget` / `Compositor` / GPU Fence）、`crates/shell-tiling/src/lib.rs`（`Tiling::save_json` / `load_json` 工作区持久化）。
 
-**说明**：本机为 Windows，D4 的真实窗口渲染与控制面联调需要在对应平台（macOS / Linux 桌面）接线 `servo-core` 后补验；本清单只声明平台无关状态机逻辑通过。
+**winit 0.30 真实窗口 smoke（WSL2 Ubuntu 24.04，Xvfb :97 + xdotool，2026-12-28）**
+
+```text
+cd /root/g3/human-shell/tools/winit-smoke && cargo build --offline
+Xvfb :97 -screen 0 1024x768x24 &
+export DISPLAY=:97; unset WAYLAND_DISPLAY
+./target/debug/winit-smoke &
+xdotool search --name "winit smoke" → 2097154
+xdotool key ctrl+shift+h / ctrl+shift+v / ctrl+shift+w / ctrl+shift+p
+
+[winit-smoke] window created id=WindowId(2097154)
+[winit-smoke] key Ctrl+Shift+H -> SplitHorizontal ok=true panes=3
+[winit-smoke] key Ctrl+Shift+V -> SplitVertical ok=true panes=4
+[winit-smoke] key Ctrl+Shift+W -> ClosePane ok=true panes=3
+[winit-smoke] key Ctrl+Shift+P -> TogglePalette ok=true panes=3
+[winit-smoke] frames=563863 fences_ok=563863 panes=3 active_surfaces=2 actions=["Ctrl+Shift+H->SplitHorizontal:true", "Ctrl+Shift+V->SplitVertical:true", "Ctrl+Shift+W->ClosePane:true", "Ctrl+Shift+P->TogglePalette:true"]
+app_exit=0
+```
+
+**说明**：本机为 Windows，D4 的真实窗口渲染与控制面联调需要在对应平台（macOS / Linux 桌面）接线 `servo-core` 后补验；本清单只声明平台无关状态机逻辑与 X11 真实窗口事件循环 smoke 通过。`tools/winit-smoke` 为独立 workspace，不影响主 workspace 的 24 个测试。

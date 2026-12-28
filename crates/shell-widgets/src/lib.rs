@@ -150,6 +150,259 @@ impl SelectPopup {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 其他 EmbedderControl 覆盖层：ContextMenu / SimpleDialog / ColorPicker / Tooltip / FilePicker
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuItem {
+    pub label: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContextMenu {
+    pub open: bool,
+    pub anchor: Rect,
+    pub items: Vec<MenuItem>,
+    pub highlighted: usize,
+}
+
+impl ContextMenu {
+    pub fn open(anchor: Rect, items: Vec<MenuItem>) -> Self {
+        let highlighted = items.iter().position(|i| i.enabled).unwrap_or(0);
+        Self {
+            open: true,
+            anchor,
+            items,
+            highlighted,
+        }
+    }
+
+    /// 上下移动高亮项（跳过 disabled，循环回绕）。
+    pub fn move_highlight(&mut self, delta: i32) {
+        let n = self.items.len();
+        if n == 0 {
+            return;
+        }
+        let mut idx = self.highlighted as i32;
+        for _ in 0..n {
+            idx = (idx + delta).rem_euclid(n as i32);
+            if self.items[idx as usize].enabled {
+                self.highlighted = idx as usize;
+                return;
+            }
+        }
+    }
+
+    pub fn confirm(&mut self) -> Option<usize> {
+        if !self.open {
+            return None;
+        }
+        let idx = self.highlighted;
+        if self.items.get(idx).map(|i| !i.enabled).unwrap_or(true) {
+            return None;
+        }
+        self.open = false;
+        Some(idx)
+    }
+
+    pub fn cancel(&mut self) {
+        self.open = false;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialogResult {
+    Accepted,
+    Dismissed,
+    Text(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimpleDialog {
+    pub open: bool,
+    pub kind: DialogKind,
+    pub message: String,
+    pub input: String,
+}
+
+impl SimpleDialog {
+    fn new(kind: DialogKind, message: &str, input: &str) -> Self {
+        Self {
+            open: true,
+            kind,
+            message: message.to_string(),
+            input: input.to_string(),
+        }
+    }
+
+    pub fn alert(message: &str) -> Self {
+        Self::new(DialogKind::Alert, message, "")
+    }
+
+    pub fn confirm(message: &str) -> Self {
+        Self::new(DialogKind::Confirm, message, "")
+    }
+
+    pub fn prompt(message: &str, default_value: &str) -> Self {
+        Self::new(DialogKind::Prompt, message, default_value)
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        if self.kind == DialogKind::Prompt {
+            self.input.push(c);
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if self.kind == DialogKind::Prompt {
+            self.input.pop();
+        }
+    }
+
+    pub fn accept(&mut self) -> Option<DialogResult> {
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        Some(match self.kind {
+            DialogKind::Alert | DialogKind::Confirm => DialogResult::Accepted,
+            DialogKind::Prompt => DialogResult::Text(self.input.clone()),
+        })
+    }
+
+    pub fn dismiss(&mut self) -> Option<DialogResult> {
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        Some(DialogResult::Dismissed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorPicker {
+    pub open: bool,
+    pub anchor: Rect,
+    pub value: String,
+    pub original: String,
+}
+
+impl ColorPicker {
+    pub fn open(anchor: Rect, initial: &str) -> Self {
+        let value = normalize_hex(initial).unwrap_or_else(|| "#000000".to_string());
+        Self {
+            open: true,
+            anchor,
+            value: value.clone(),
+            original: value,
+        }
+    }
+
+    /// 设置颜色值（仅接受 `#rrggbb`）。
+    pub fn set_value(&mut self, value: &str) -> bool {
+        match normalize_hex(value) {
+            Some(v) => {
+                self.value = v;
+                true
+            },
+            None => false,
+        }
+    }
+
+    pub fn confirm(&mut self) -> Option<String> {
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        Some(self.value.clone())
+    }
+
+    /// 取消：恢复原值。
+    pub fn cancel(&mut self) -> String {
+        self.open = false;
+        self.value = self.original.clone();
+        self.value.clone()
+    }
+}
+
+fn normalize_hex(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_start_matches('#');
+    if s.len() == 6 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(format!("#{}", s.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tooltip {
+    pub text: String,
+    pub anchor: Rect,
+    pub visible: bool,
+}
+
+impl Tooltip {
+    pub fn show(text: &str, anchor: Rect) -> Self {
+        Self {
+            text: text.to_string(),
+            anchor,
+            visible: true,
+        }
+    }
+
+    pub fn hide(&mut self) {
+        self.visible = false;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilePicker {
+    pub open: bool,
+    pub multiple: bool,
+    pub directory: bool,
+    pub selected: Vec<String>,
+}
+
+impl FilePicker {
+    pub fn open(multiple: bool, directory: bool) -> Self {
+        Self {
+            open: true,
+            multiple,
+            directory,
+            selected: Vec::new(),
+        }
+    }
+
+    pub fn select(&mut self, path: &str) {
+        if !self.multiple {
+            self.selected.clear();
+        }
+        self.selected.push(path.to_string());
+    }
+
+    pub fn confirm(&mut self) -> Option<Vec<String>> {
+        if !self.open || self.selected.is_empty() {
+            return None;
+        }
+        self.open = false;
+        Some(self.selected.clone())
+    }
+
+    pub fn cancel(&mut self) {
+        self.open = false;
+        self.selected.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +458,70 @@ mod tests {
         assert!(!p2.open);
         assert_eq!(p2.selected, 0);
         assert_eq!(p2.highlighted, 0);
+    }
+
+    #[test]
+    fn embedder_controls_state_machines() {
+        // ContextMenu：跳过 disabled 并回绕
+        let mut menu = ContextMenu::open(
+            Rect::new(5.0, 5.0, 120.0, 80.0),
+            vec![
+                MenuItem { label: "复制".into(), enabled: true },
+                MenuItem { label: "粘贴".into(), enabled: false },
+                MenuItem { label: "检查".into(), enabled: true },
+            ],
+        );
+        assert_eq!(menu.highlighted, 0);
+        menu.move_highlight(1);
+        assert_eq!(menu.highlighted, 2);
+        menu.move_highlight(1);
+        assert_eq!(menu.highlighted, 0);
+        assert_eq!(menu.confirm(), Some(0));
+        assert!(!menu.open);
+        assert_eq!(menu.confirm(), None);
+
+        // SimpleDialog：alert / confirm / prompt
+        let mut alert = SimpleDialog::alert("确定要继续吗？");
+        assert_eq!(alert.accept(), Some(DialogResult::Accepted));
+        assert_eq!(alert.accept(), None);
+        let mut confirm = SimpleDialog::confirm("删除？");
+        assert_eq!(confirm.dismiss(), Some(DialogResult::Dismissed));
+        let mut prompt = SimpleDialog::prompt("名称", "ab");
+        prompt.type_char('c');
+        prompt.backspace();
+        prompt.type_char('d');
+        assert_eq!(prompt.input, "abd");
+        assert_eq!(prompt.accept(), Some(DialogResult::Text("abd".into())));
+
+        // ColorPicker：校验 #rrggbb，取消恢复原值
+        let mut cp = ColorPicker::open(Rect::new(0.0, 0.0, 10.0, 10.0), "#AABBCC");
+        assert_eq!(cp.value, "#aabbcc");
+        assert!(cp.set_value("#123456"));
+        assert!(!cp.set_value("red"));
+        assert!(!cp.set_value("#12345"));
+        assert_eq!(cp.cancel(), "#aabbcc");
+        let mut cp2 = ColorPicker::open(Rect::new(0.0, 0.0, 10.0, 10.0), "#000000");
+        assert!(cp2.set_value("#ffffff"));
+        assert_eq!(cp2.confirm(), Some("#ffffff".to_string()));
+
+        // Tooltip
+        let mut tip = Tooltip::show("提示", Rect::new(1.0, 1.0, 10.0, 10.0));
+        assert!(tip.visible);
+        tip.hide();
+        assert!(!tip.visible);
+
+        // FilePicker：单选覆盖、多选累积、空选择不能确认
+        let mut fp = FilePicker::open(false, false);
+        fp.select("a.txt");
+        fp.select("b.txt");
+        assert_eq!(fp.confirm(), Some(vec!["b.txt".to_string()]));
+        let mut fp2 = FilePicker::open(true, false);
+        fp2.select("a.txt");
+        fp2.select("b.txt");
+        assert_eq!(fp2.confirm(), Some(vec!["a.txt".to_string(), "b.txt".to_string()]));
+        let mut fp3 = FilePicker::open(true, true);
+        assert_eq!(fp3.confirm(), None);
+        fp3.cancel();
+        assert!(!fp3.open);
     }
 }

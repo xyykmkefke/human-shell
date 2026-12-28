@@ -23,16 +23,18 @@
 | D6 | 无头壳层会话接线（S9/D4 平台无关部分） | `ShellSession` 把平铺分屏 + 帧调度器 + 命令面板 + `HandoffDock` + `SplitDelegate` + `MemoryArbiter` 串成一个状态机：开窗格/派生 Agent 分屏/挂起接管/释放/外部逃生舱/冷驱逐后隐藏窗格不再参与帧调度 | ☑ 通过（`shell-app`：`shell_session_wires_handoff_delegate_and_palette`） |
 | D7 | 多窗格合成显存预算与 GPU Fence（`shell-compositor`） | 单面字节 = 宽×高×4B/px×缓冲数（4K 单/双 ≈ 33/66MB，4K@2x 单/双 ≈ 132/265MB，默认 4 面 ≈ 1.06GB）；超预算/超活跃数时折叠窗格回退 `HeadlessNoOp`，强制合成窗格返回错误并登记冷驱逐请求；`present` 插入 GPU Fence，`wait_fence` 按序完成；`HeadlessNoOp` 不提交 GPU | ☑ 通过（`shell-compositor`：`surface_bytes_match_4k_math`、`budget_fallback_to_headless_and_cold_evict`、`gpu_fence_ordering_and_headless_no_submit`） |
 | D8 | Stylo 规则切换器 + 遥测 HUD（总书 2.3） | 规则集循环切换（default → pure-reading → code-docs-two-column），支持逐窗格覆盖；遥测快照含 fps / 内存占用与预算 / 活跃与冷驱逐会话数 / 挂起数，`memory_ratio` 正确 | ☑ 通过（`shell-hud`：`style_switcher_and_telemetry_hud`） |
+| D9 | 其余 `EmbedderControl` 覆盖层（总书 2.3） | `ContextMenu`（跳过 disabled + 回绕 + 确认/取消）、`SimpleDialog`（alert/confirm/prompt，prompt 可输入/退格）、`ColorPicker`（校验 `#rrggbb`、取消恢复原值）、`Tooltip`、`FilePicker`（单选覆盖/多选累积/空选择不可确认） | ☑ 通过（`shell-widgets`：`embedder_controls_state_machines`） |
+| D10 | 全键盘平铺键位映射（总书 2.3） | `Keymap` 默认键位（`Ctrl+Shift+H/V` 分割、`Ctrl+Shift+W` 关闭、`Alt+H/J/K/L` 焦点、`Ctrl+Shift+=/-` 比例、`Ctrl+Shift+P` 命令面板、`Ctrl+F` 页内查找）；`ShellSession::apply_action` 驱动分割/关闭/焦点/比例/面板/查找 | ☑ 通过（`shell-app`：`keymap_and_full_keyboard_tiling`） |
 
-**结论**：◑ 平台无关核心通过（D1–D3、D5–D8）；D4 待对应平台联调　☐ 通过　☐ 不通过
+**结论**：◑ 平台无关核心通过（D1–D3、D5–D10）；D4 待对应平台联调　☐ 通过　☐ 不通过
 
 ---
 
 ## 2. 实测记录（2026-12-28，Windows，`build.bat test --workspace`）
 
 ```text
-shell-app        3 passed  (frame_scheduler_tiered_refresh, keychain_origin_binding,
-                            shell_session_wires_handoff_delegate_and_palette)
+shell-app        4 passed  (frame_scheduler_tiered_refresh, keychain_origin_binding,
+                            shell_session_wires_handoff_delegate_and_palette, keymap_and_full_keyboard_tiling)
 shell-compositor 3 passed  (surface_bytes_match_4k_math, budget_fallback_to_headless_and_cold_evict,
                             gpu_fence_ordering_and_headless_no_submit)
 shell-hud        5 passed  (handoff_dock_takeover_and_external_escape, split_and_delegate_spawns_isolated_agent_session,
@@ -40,8 +42,8 @@ shell-hud        5 passed  (handoff_dock_takeover_and_external_escape, split_and
                             style_switcher_and_telemetry_hud)
 shell-ime        3 passed
 shell-tiling     3 passed
-shell-widgets    2 passed
-合计 19 passed / 0 failed
+shell-widgets    3 passed  (find_in_page_next_prev_wrap, select_popup_navigation, embedder_controls_state_machines)
+合计 21 passed / 0 failed
 ```
 
 **落盘代码**：`crates/shell-hud/src/lib.rs`（`HandoffDock` / `SplitDelegate` / `MemoryArbiter` / `EvictedSessionRecord` / `CommandPalette` / `StyleSwitcher` / `TelemetryHud`）、`crates/shell-app/src/lib.rs`（`ShellSession` 无头壳层接线）、`crates/shell-compositor/src/lib.rs`（`SurfaceBudget` / `Compositor` / GPU Fence）。

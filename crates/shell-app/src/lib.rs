@@ -5,7 +5,7 @@ use shell_hud::{
     CommandPalette, DelegatedTask, DockAction, EvictedSessionRecord, HandoffDock, LeaseState,
     MemoryArbiter, PaletteState, RenderState, SplitDelegate,
 };
-use shell_tiling::{Axis, PaneId, Rect, Tiling};
+use shell_tiling::{Axis, Direction, PaneId, Rect, Tiling};
 use shell_widgets::FindState;
 
 // ---------------------------------------------------------------------------
@@ -173,6 +173,61 @@ pub fn normalize_origin(raw: &str) -> Option<String> {
 // Handoff Dock + Split & Delegate + 租约感知内存仲裁
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    SplitHorizontal,
+    SplitVertical,
+    ClosePane,
+    FocusLeft,
+    FocusDown,
+    FocusUp,
+    FocusRight,
+    ResizeGrow,
+    ResizeShrink,
+    TogglePalette,
+    OpenFind,
+}
+
+/// 全键盘平铺键位映射（总书 2.3）。
+#[derive(Clone, Debug, Default)]
+pub struct Keymap {
+    bindings: Vec<(String, Action)>,
+}
+
+impl Keymap {
+    pub fn default_map() -> Self {
+        let mut k = Self::default();
+        for (chord, action) in [
+            ("Ctrl+Shift+H", Action::SplitHorizontal),
+            ("Ctrl+Shift+V", Action::SplitVertical),
+            ("Ctrl+Shift+W", Action::ClosePane),
+            ("Alt+H", Action::FocusLeft),
+            ("Alt+J", Action::FocusDown),
+            ("Alt+K", Action::FocusUp),
+            ("Alt+L", Action::FocusRight),
+            ("Ctrl+Shift+=", Action::ResizeGrow),
+            ("Ctrl+Shift+-", Action::ResizeShrink),
+            ("Ctrl+Shift+P", Action::TogglePalette),
+            ("Ctrl+F", Action::OpenFind),
+        ] {
+            k.bind(chord, action);
+        }
+        k
+    }
+
+    pub fn bind(&mut self, chord: &str, action: Action) {
+        if let Some(b) = self.bindings.iter_mut().find(|(c, _)| c == chord) {
+            b.1 = action;
+        } else {
+            self.bindings.push((chord.to_string(), action));
+        }
+    }
+
+    pub fn resolve(&self, chord: &str) -> Option<Action> {
+        self.bindings.iter().find(|(c, _)| c == chord).map(|(_, a)| *a)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaneSession {
     pub pane: PaneId,
@@ -191,6 +246,8 @@ pub struct ShellSession {
     pub palette: CommandPalette,
     pub arbiter: MemoryArbiter,
     pub panes: Vec<PaneSession>,
+    pub palette_open: bool,
+    pub find_open: bool,
 }
 
 impl ShellSession {
@@ -213,6 +270,79 @@ impl ShellSession {
                 title: "起始页".into(),
                 owner: "human".into(),
             }],
+            palette_open: false,
+            find_open: false,
+        }
+    }
+
+    /// 执行全键盘平铺动作（由 `Keymap` 解析出的 `Action` 驱动）。
+    pub fn apply_action(&mut self, action: Action) -> bool {
+        match action {
+            Action::SplitHorizontal | Action::SplitVertical => {
+                let axis = if action == Action::SplitHorizontal {
+                    Axis::Horizontal
+                } else {
+                    Axis::Vertical
+                };
+                let pane = self.delegate.tiling_mut().split_focused(axis, 0.5);
+                self.scheduler.register(pane.0);
+                self.scheduler.set_focused(pane.0);
+                let sid = format!("pane-{}", pane.0);
+                self.palette.add(&sid, "新窗格", "", PaletteState::Active);
+                let _ = self.arbiter.request_new_session(
+                    self.record(&sid, ""),
+                    RenderState::AttachedVisible,
+                    LeaseState::HumanOwned,
+                    1024,
+                );
+                self.panes.push(PaneSession {
+                    pane,
+                    session_id: sid,
+                    url: String::new(),
+                    title: "新窗格".into(),
+                    owner: "human".into(),
+                });
+                true
+            },
+            Action::ClosePane => {
+                let focused = self.delegate.tiling().focused;
+                if self.delegate.tiling_mut().close_focused().is_none() {
+                    return false;
+                }
+                self.scheduler.set_visible(focused.0, false);
+                self.panes.retain(|p| p.pane != focused);
+                self.scheduler.set_focused(self.delegate.tiling().focused.0);
+                true
+            },
+            Action::FocusLeft | Action::FocusDown | Action::FocusUp | Action::FocusRight => {
+                let dir = match action {
+                    Action::FocusLeft => Direction::Left,
+                    Action::FocusDown => Direction::Down,
+                    Action::FocusUp => Direction::Up,
+                    _ => Direction::Right,
+                };
+                let moved = self.delegate.tiling_mut().focus_direction(dir, self.window);
+                if moved {
+                    self.scheduler.set_focused(self.delegate.tiling().focused.0);
+                }
+                moved
+            },
+            Action::ResizeGrow => {
+                self.delegate.tiling_mut().resize_focused(0.05);
+                true
+            },
+            Action::ResizeShrink => {
+                self.delegate.tiling_mut().resize_focused(-0.05);
+                true
+            },
+            Action::TogglePalette => {
+                self.palette_open = !self.palette_open;
+                true
+            },
+            Action::OpenFind => {
+                self.find_open = true;
+                true
+            },
         }
     }
 
@@ -455,5 +585,46 @@ mod tests {
         assert!(s.evict_cold("human-s1"));
         let due = s.tick(1000.0);
         assert!(!due.contains(&p2.0), "evicted pane must not be scheduled: {due:?}");
+    }
+
+    #[test]
+    fn keymap_and_full_keyboard_tiling() {
+        let km = Keymap::default_map();
+        assert_eq!(km.resolve("Ctrl+Shift+H"), Some(Action::SplitHorizontal));
+        assert_eq!(km.resolve("Ctrl+Shift+V"), Some(Action::SplitVertical));
+        assert_eq!(km.resolve("Ctrl+Shift+W"), Some(Action::ClosePane));
+        assert_eq!(km.resolve("Alt+H"), Some(Action::FocusLeft));
+        assert_eq!(km.resolve("Alt+L"), Some(Action::FocusRight));
+        assert_eq!(km.resolve("Ctrl+Shift+="), Some(Action::ResizeGrow));
+        assert_eq!(km.resolve("Ctrl+Shift+P"), Some(Action::TogglePalette));
+        assert_eq!(km.resolve("Ctrl+F"), Some(Action::OpenFind));
+        assert_eq!(km.resolve("Ctrl+Q"), None);
+
+        let mut s = ShellSession::new(Rect::new(0.0, 0.0, 1000.0, 800.0));
+        assert!(s.apply_action(Action::SplitHorizontal));
+        assert_eq!(s.layout().len(), 2);
+        assert_eq!(s.panes.len(), 2);
+        // 焦点在右侧新窗格；Alt+H 回到左侧
+        assert_eq!(s.delegate.tiling().focused, PaneId(2));
+        assert!(s.apply_action(Action::FocusLeft));
+        assert_eq!(s.delegate.tiling().focused, PaneId(1));
+        // 调整比例
+        let before = s.layout().iter().find(|(id, _)| *id == PaneId(1)).unwrap().1.w;
+        assert!(s.apply_action(Action::ResizeGrow));
+        let after = s.layout().iter().find(|(id, _)| *id == PaneId(1)).unwrap().1.w;
+        assert!(after > before, "ratio should grow: {before} -> {after}");
+        // 垂直分割 + 关闭聚焦窗格
+        assert!(s.apply_action(Action::SplitVertical));
+        assert_eq!(s.layout().len(), 3);
+        assert!(s.apply_action(Action::ClosePane));
+        assert_eq!(s.layout().len(), 2);
+        // 命令面板与页内查找开关
+        assert!(!s.palette_open);
+        assert!(s.apply_action(Action::TogglePalette));
+        assert!(s.palette_open);
+        assert!(s.apply_action(Action::TogglePalette));
+        assert!(!s.palette_open);
+        assert!(s.apply_action(Action::OpenFind));
+        assert!(s.find_open);
     }
 }

@@ -2,11 +2,13 @@
 //!
 //! 在 Xvfb（WSL2）下运行：`xvfb-run -a cargo run`；可用 `xdotool key ctrl+shift+h` 注入真实 X11 键事件。
 //! 设置 `WINIT_SMOKE_MCP=<browserd-mcp 路径>` 与 `WINIT_SMOKE_BRIDGE=<servo-bridge 路径>` 时，
-//! 额外经 `browserd-mcp` 控制面驱动真实 Servo `WebView`（D4 部分）。
+//! 额外经 `browserd-mcp` 控制面驱动真实 Servo `WebView`，并验证
+//! `Handoff-Suspended` → `Handoff Dock` 浮窗 → 人类释放 → `handoff.release` 控制面闭环（D4 部分）。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -14,11 +16,22 @@ use serde_json::{json, Value};
 use shell_app::{Keymap, ShellSession};
 use shell_tiling::Rect;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
+
+enum ShellEvent {
+    AgentSuspended {
+        session_id: String,
+        reason: String,
+        url: String,
+    },
+    ReleaseDone {
+        summary: String,
+    },
+}
 
 struct McpClient {
     child: Child,
@@ -33,7 +46,7 @@ impl McpClient {
             .env("BROWSERD_SERVO_BRIDGE", bridge)
             .env("BROWSERD_SPOOL", spool)
             .env("BROWSERD_STREAM", "winit-smoke")
-            .env("BROWSERD_WHITELIST", "human-s1")
+            .env("BROWSERD_WHITELIST", "agent-a7-s1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -117,7 +130,13 @@ fn serve_page(listener: TcpListener) {
     }
 }
 
-fn run_mcp_smoke(mcp: &str, bridge: &str, spool: &str) -> String {
+fn run_mcp_smoke(
+    mcp: &str,
+    bridge: &str,
+    spool: &str,
+    events: Sender<ShellEvent>,
+    release_rx: Receiver<()>,
+) -> String {
     let listener = match TcpListener::bind(("127.0.0.1", 0)) {
         Ok(l) => l,
         Err(e) => return format!("bind failed: {e}"),
@@ -131,6 +150,7 @@ fn run_mcp_smoke(mcp: &str, bridge: &str, spool: &str) -> String {
         Err(e) => return format!("spawn failed: {e}"),
     };
     let human = "human-socketpair-token";
+    let agent = "agent-pairing-issued-token";
     let created = client.call(
         "session.create",
         json!({
@@ -186,16 +206,103 @@ fn run_mcp_smoke(mcp: &str, bridge: &str, spool: &str) -> String {
         leaked,
         has_heading
     );
-    format!(
-        "title={} nodes={} redacted={} leaked={} heading={}",
-        nav["title"], nodes.len(), redacted, leaked, has_heading
-    )
+
+    // Agent 会话：域白名单只允许 docs.rs，导航到本地页面 → 出口 PEP 挂起为 Handoff-Suspended
+    let agent_created = client.call(
+        "session.create",
+        json!({
+            "_capability_token": agent,
+            "session_id": "agent-a7-s1",
+            "agent_id": "a7",
+            "domains": ["docs.rs"],
+            "lease_epoch": 1,
+            "request_id": "winit-a1",
+        }),
+    );
+    match agent_created {
+        Ok(v) => println!(
+            "[winit-smoke] mcp agent session.create owner={} whitelist={}",
+            v["owner"], v["policy"]["domain_whitelist"]
+        ),
+        Err(e) => return format!("agent session.create failed: {e}"),
+    }
+    let blocked = client.call(
+        "navigate",
+        json!({
+            "_capability_token": agent,
+            "session_id": "agent-a7-s1",
+            "url": url,
+            "lease_epoch": 1,
+            "request_id": "winit-a2",
+        }),
+    );
+    let reason = match blocked {
+        Ok(v) => return format!("agent navigate unexpectedly allowed: {v}"),
+        Err(e) => {
+            println!("[winit-smoke] mcp agent navigate blocked: {e}");
+            e
+        }
+    };
+    let _ = events.send(ShellEvent::AgentSuspended {
+        session_id: "agent-a7-s1".to_string(),
+        reason,
+        url: url.clone(),
+    });
+    if release_rx.recv_timeout(Duration::from_secs(8)).is_err() {
+        return "timed out waiting for shell handoff.release".to_string();
+    }
+    let released = client.call(
+        "handoff.release",
+        json!({ "_capability_token": human, "session_id": "agent-a7-s1" }),
+    );
+    let released = match released {
+        Ok(v) => v,
+        Err(e) => return format!("handoff.release failed: {e}"),
+    };
+    println!(
+        "[winit-smoke] mcp handoff.release released={} was_suspended={} owner={}",
+        released["released"], released["was_suspended"], released["owner"]
+    );
+    let list = client.call("session.list", json!({ "_capability_token": human }));
+    let list = match list {
+        Ok(v) => v,
+        Err(e) => return format!("session.list failed: {e}"),
+    };
+    let agent_state = list["sessions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["session_id"] == "agent-a7-s1"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let restored = agent_state["owner"] == "human" && agent_state["handoff_suspended"].is_null();
+    println!(
+        "[winit-smoke] mcp session.list agent-a7-s1 owner={} handoff_suspended={} restored={}",
+        agent_state["owner"], agent_state["handoff_suspended"], restored
+    );
+    let summary = format!(
+        "title={} nodes={} redacted={} leaked={} heading={} released={} was_suspended={} restored={}",
+        nav["title"],
+        nodes.len(),
+        redacted,
+        leaked,
+        has_heading,
+        released["released"],
+        released["was_suspended"],
+        restored
+    );
+    let _ = events.send(ShellEvent::ReleaseDone {
+        summary: summary.clone(),
+    });
+    summary
 }
 
 struct App {
     session: ShellSession,
     keymap: Keymap,
     window: Option<Window>,
+    main_window_id: Option<WindowId>,
+    dock_window: Option<Window>,
+    dock_session: Option<String>,
+    dock_release_at: Option<Instant>,
     modifiers: ModifiersState,
     frames: u32,
     fences_ok: u32,
@@ -203,6 +310,8 @@ struct App {
     started: Instant,
     exit_after: Duration,
     exiting: bool,
+    events_rx: Option<Receiver<ShellEvent>>,
+    release_tx: Option<Sender<()>>,
     mcp: Option<JoinHandle<String>>,
     mcp_summary: Option<String>,
 }
@@ -211,7 +320,8 @@ impl App {
     fn new() -> Self {
         let mut session = ShellSession::new(Rect::new(0.0, 0.0, 800.0, 600.0));
         session.open_pane("human-s1", "https://docs.rs/servo", "Servo 文档", "human");
-        let mcp = match (
+        session.delegate_to_agent("a7", "选中文本");
+        let (mcp, events_rx, release_tx) = match (
             std::env::var("WINIT_SMOKE_MCP"),
             std::env::var("WINIT_SMOKE_BRIDGE"),
         ) {
@@ -219,14 +329,17 @@ impl App {
                 let spool = std::env::var("WINIT_SMOKE_SPOOL")
                     .unwrap_or_else(|_| "/tmp/winit-smoke-spool".to_string());
                 let _ = std::fs::create_dir_all(&spool);
-                Some(std::thread::spawn(move || {
-                    run_mcp_smoke(&mcp, &bridge, &spool)
-                }))
+                let (events_tx, events_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    run_mcp_smoke(&mcp, &bridge, &spool, events_tx, release_rx)
+                });
+                (Some(handle), Some(events_rx), Some(release_tx))
             }
-            _ => None,
+            _ => (None, None, None),
         };
         let exit_after = if mcp.is_some() {
-            Duration::from_secs(12)
+            Duration::from_secs(15)
         } else {
             Duration::from_secs(4)
         };
@@ -234,6 +347,10 @@ impl App {
             session,
             keymap: Keymap::default_map(),
             window: None,
+            main_window_id: None,
+            dock_window: None,
+            dock_session: None,
+            dock_release_at: None,
             modifiers: ModifiersState::empty(),
             frames: 0,
             fences_ok: 0,
@@ -241,6 +358,8 @@ impl App {
             started: Instant::now(),
             exit_after,
             exiting: false,
+            events_rx,
+            release_tx,
             mcp,
             mcp_summary: None,
         }
@@ -265,6 +384,67 @@ impl App {
         };
         parts.push(k);
         Some(parts.join("+"))
+    }
+
+    fn drain_events(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(rx) = &self.events_rx else { return };
+        let events: Vec<ShellEvent> = rx.try_iter().collect();
+        for event in events {
+            match event {
+                ShellEvent::AgentSuspended {
+                    session_id,
+                    reason,
+                    url,
+                } => {
+                    self.session.on_handoff_suspended(&session_id, &reason, &url);
+                    for e in self.session.dock.entries() {
+                        println!(
+                            "[winit-smoke] dock entry session={} pane={:?} highlighted={} reason={}",
+                            e.session_id, e.pane, e.highlighted, e.reason
+                        );
+                    }
+                    let attrs = Window::default_attributes()
+                        .with_title("Handoff Dock")
+                        .with_inner_size(LogicalSize::new(360.0, 120.0))
+                        .with_position(LogicalPosition::new(420.0, 20.0));
+                    match event_loop.create_window(attrs) {
+                        Ok(w) => {
+                            println!("[winit-smoke] dock window created id={:?}", w.id());
+                            self.dock_window = Some(w);
+                        }
+                        Err(e) => eprintln!("[winit-smoke] dock window failed: {e}"),
+                    }
+                    self.dock_session = Some(session_id);
+                    self.dock_release_at = Some(Instant::now() + Duration::from_millis(1500));
+                }
+                ShellEvent::ReleaseDone { summary } => {
+                    println!("[winit-smoke] mcp handoff summary: {summary}");
+                }
+            }
+        }
+    }
+
+    fn tick_dock_release(&mut self) {
+        let Some(deadline) = self.dock_release_at else { return };
+        if Instant::now() < deadline {
+            return;
+        }
+        self.dock_release_at = None;
+        if let Some(session_id) = self.dock_session.take() {
+            let action = self.session.release_handoff(&session_id);
+            println!(
+                "[winit-smoke] dock release action={:?} entries={}",
+                action,
+                self.session.dock.entries().len()
+            );
+            if let Some(tx) = &self.release_tx {
+                let _ = tx.send(());
+            }
+        }
+        if let Some(w) = self.dock_window.take() {
+            drop(w);
+            println!("[winit-smoke] dock window closed");
+        }
     }
 
     fn finish(&mut self, event_loop: &ActiveEventLoop) {
@@ -300,6 +480,7 @@ impl ApplicationHandler for App {
             match event_loop.create_window(attrs) {
                 Ok(w) => {
                     println!("[winit-smoke] window created id={:?}", w.id());
+                    self.main_window_id = Some(w.id());
                     self.window = Some(w);
                 }
                 Err(e) => {
@@ -310,7 +491,10 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if Some(id) != self.main_window_id {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
@@ -364,6 +548,8 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.drain_events(event_loop);
+        self.tick_dock_release();
         if let Some(w) = &self.window {
             w.request_redraw();
         }

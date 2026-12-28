@@ -78,6 +78,12 @@ dependencies = [
 [[package]]
 name = "shell-app"
 version = "0.1.0"
+dependencies = [
+ "shell-hud",
+ "shell-ime",
+ "shell-tiling",
+ "shell-widgets",
+]
 
 [[package]]
 name = "shell-hud"

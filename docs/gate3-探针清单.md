@@ -20,23 +20,25 @@
 | D3 | 租约感知 `Cold-Evicted` 内存仲裁与背压 | 超预算时仅按 LRU 冷驱逐 `Detached-Semantic`/`Frozen-Suspended` 且 `Unowned` 的会话；严禁驱逐 `Attached-Visible`、`Handoff-Suspended`、活跃 `Agent-Owned`；全为活跃任务时返回 `ResourceExhausted` 且不提交驱逐；`EvictedSessionRecord` 序列化 < 1KB；显式 `evict_cold` 可用 | ☑ 通过（`shell-hud`：`lease_aware_cold_eviction_and_backpressure`） |
 | D4 | 真实窗口 / 控制面联调 | `Handoff Dock` 浮窗渲染、`handoff.release` 经控制面下发、派生会话经 `browserd-mcp` 驱动真实 `WebView` | ☐ 待做（需对应平台联调 `servo-core` 控制面与 `shell-compositor`） |
 | D5 | 命令面板模糊检索活跃与冷驱逐会话（总书 2.3） | 大小写不敏感子序列匹配（标题 / URL / session_id），连续命中加分；活跃与 `ColdEvicted` 会话都能被检索；`next`/`prev` 循环回绕；空查询返回全部 | ☑ 通过（`shell-hud`：`command_palette_fuzzy_search_active_and_evicted`） |
+| D6 | 无头壳层会话接线（S9/D4 平台无关部分） | `ShellSession` 把平铺分屏 + 帧调度器 + 命令面板 + `HandoffDock` + `SplitDelegate` + `MemoryArbiter` 串成一个状态机：开窗格/派生 Agent 分屏/挂起接管/释放/外部逃生舱/冷驱逐后隐藏窗格不再参与帧调度 | ☑ 通过（`shell-app`：`shell_session_wires_handoff_delegate_and_palette`） |
 
-**结论**：◑ 平台无关核心通过（D1–D3、D5）；D4 待对应平台联调　☐ 通过　☐ 不通过
+**结论**：◑ 平台无关核心通过（D1–D3、D5、D6）；D4 待对应平台联调　☐ 通过　☐ 不通过
 
 ---
 
 ## 2. 实测记录（2026-12-28，Windows，`build.bat test --workspace`）
 
 ```text
-shell-app     2 passed  (frame_scheduler_tiered_refresh, keychain_origin_binding)
+shell-app     3 passed  (frame_scheduler_tiered_refresh, keychain_origin_binding,
+                         shell_session_wires_handoff_delegate_and_palette)
 shell-hud     4 passed  (handoff_dock_takeover_and_external_escape, split_and_delegate_spawns_isolated_agent_session,
                          lease_aware_cold_eviction_and_backpressure, command_palette_fuzzy_search_active_and_evicted)
 shell-ime     3 passed
 shell-tiling  3 passed
 shell-widgets 2 passed
-合计 14 passed / 0 failed
+合计 15 passed / 0 failed
 ```
 
-**落盘代码**：`crates/shell-hud/src/lib.rs`（`HandoffDock` / `SplitDelegate` / `MemoryArbiter` / `EvictedSessionRecord` / `CommandPalette`）。
+**落盘代码**：`crates/shell-hud/src/lib.rs`（`HandoffDock` / `SplitDelegate` / `MemoryArbiter` / `EvictedSessionRecord` / `CommandPalette`）、`crates/shell-app/src/lib.rs`（`ShellSession` 无头壳层接线）。
 
 **说明**：本机为 Windows，D4 的真实窗口渲染与控制面联调需要在对应平台（macOS / Linux 桌面）接线 `servo-core` 后补验；本清单只声明平台无关状态机逻辑通过。

@@ -3,4 +3,10 @@ name = "shell-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "human-shell · 逐 WebView 帧调度器（分级刷新率）+ OS Keychain 来源绑定填充逻辑"
+description = "human-shell · 逐 WebView 帧调度器（分级刷新率）+ OS Keychain 来源绑定填充逻辑 + 无头壳层会话接线"
+
+[dependencies]
+shell-tiling = { path = "../shell-tiling" }
+shell-hud = { path = "../shell-hud" }
+shell-widgets = { path = "../shell-widgets" }
+shell-ime = { path = "../shell-ime" }

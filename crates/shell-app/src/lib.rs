@@ -1,4 +1,12 @@
-//! shell-app — 逐 `WebView` 帧调度器（分级刷新率）与 OS Keychain 来源绑定填充逻辑（总书 2.2 / 2.3）。
+//! shell-app — 逐 `WebView` 帧调度器（分级刷新率）、OS Keychain 来源绑定填充逻辑与
+//! 无头壳层会话接线（总书 2.2 / 2.3 / Gate 3）。
+
+use shell_hud::{
+    CommandPalette, DelegatedTask, DockAction, EvictedSessionRecord, HandoffDock, LeaseState,
+    MemoryArbiter, PaletteState, RenderState, SplitDelegate,
+};
+use shell_tiling::{Axis, PaneId, Rect, Tiling};
+use shell_widgets::FindState;
 
 // ---------------------------------------------------------------------------
 // 逐 WebView 帧调度器（分级刷新率）
@@ -160,6 +168,184 @@ pub fn normalize_origin(raw: &str) -> Option<String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 无头壳层会话接线（S9/D4 的平台无关部分）：平铺 + 帧调度 + 命令面板 +
+// Handoff Dock + Split & Delegate + 租约感知内存仲裁
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneSession {
+    pub pane: PaneId,
+    pub session_id: String,
+    pub url: String,
+    pub title: String,
+    pub owner: String,
+}
+
+pub struct ShellSession {
+    pub window: Rect,
+    pub scheduler: FrameScheduler,
+    pub find: FindState,
+    pub dock: HandoffDock,
+    pub delegate: SplitDelegate,
+    pub palette: CommandPalette,
+    pub arbiter: MemoryArbiter,
+    pub panes: Vec<PaneSession>,
+}
+
+impl ShellSession {
+    pub fn new(window: Rect) -> Self {
+        let mut scheduler = FrameScheduler::new(FrameBudget::default());
+        scheduler.register(1);
+        scheduler.set_focused(1);
+        Self {
+            window,
+            scheduler,
+            find: FindState::default(),
+            dock: HandoffDock::new(),
+            delegate: SplitDelegate::new(Tiling::new(PaneId(1))),
+            palette: CommandPalette::new(),
+            arbiter: MemoryArbiter::new(64 << 20),
+            panes: vec![PaneSession {
+                pane: PaneId(1),
+                session_id: "human-root".into(),
+                url: String::new(),
+                title: "起始页".into(),
+                owner: "human".into(),
+            }],
+        }
+    }
+
+    pub fn layout(&self) -> Vec<(PaneId, Rect)> {
+        self.delegate.tiling().layout(self.window)
+    }
+
+    fn record(&self, session_id: &str, url: &str) -> EvictedSessionRecord {
+        EvictedSessionRecord {
+            session_id: session_id.to_string(),
+            url: url.to_string(),
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            viewport_w: self.window.w as u32,
+            viewport_h: self.window.h as u32,
+            dpr: 1.0,
+            page_zoom: 1.0,
+            storage_partition: "default".to_string(),
+            causal_parent: None,
+        }
+    }
+
+    /// 打开新窗格（侧边分屏）并登记调度器 / 命令面板 / 内存仲裁器。
+    pub fn open_pane(&mut self, session_id: &str, url: &str, title: &str, owner: &str) -> PaneId {
+        let pane = self.delegate.tiling_mut().split_focused(Axis::Horizontal, 0.5);
+        self.scheduler.register(pane.0);
+        self.scheduler.set_focused(pane.0);
+        self.palette.add(session_id, title, url, PaletteState::Active);
+        let (render, lease) = if owner == "human" {
+            (RenderState::AttachedVisible, LeaseState::HumanOwned)
+        } else {
+            (
+                RenderState::DetachedSemantic,
+                LeaseState::AgentOwned {
+                    agent_id: owner.trim_start_matches("agent:").to_string(),
+                },
+            )
+        };
+        let _ = self
+            .arbiter
+            .request_new_session(self.record(session_id, url), render, lease, 1024);
+        self.panes.push(PaneSession {
+            pane,
+            session_id: session_id.to_string(),
+            url: url.to_string(),
+            title: title.to_string(),
+            owner: owner.to_string(),
+        });
+        pane
+    }
+
+    pub fn focus(&mut self, pane: PaneId) {
+        self.delegate.tiling_mut().focused = pane;
+        self.scheduler.set_focused(pane.0);
+        if let Some(p) = self.panes.iter().find(|p| p.pane == pane) {
+            let _ = self.arbiter.touch(&p.session_id);
+        }
+    }
+
+    pub fn tick(&mut self, now_ms: f64) -> Vec<u64> {
+        self.scheduler.tick(now_ms)
+    }
+
+    /// 一键派生后台 Agent 分屏（Split & Delegate）。
+    pub fn delegate_to_agent(&mut self, agent_id: &str, selection: &str) -> DelegatedTask {
+        let task = self.delegate.delegate(agent_id, selection);
+        self.scheduler.register(task.pane.0);
+        self.scheduler.set_focused(task.pane.0);
+        self.palette.add(&task.session_id, selection, "", PaletteState::Active);
+        let _ = self.arbiter.request_new_session(
+            self.record(&task.session_id, ""),
+            RenderState::DetachedSemantic,
+            LeaseState::AgentOwned {
+                agent_id: agent_id.to_string(),
+            },
+            1024,
+        );
+        self.panes.push(PaneSession {
+            pane: task.pane,
+            session_id: task.session_id.clone(),
+            url: String::new(),
+            title: selection.to_string(),
+            owner: format!("agent:{agent_id}"),
+        });
+        task
+    }
+
+    /// 监听 `Handoff-Suspended`：弹出接管浮窗并更新租约态。
+    pub fn on_handoff_suspended(&mut self, session_id: &str, reason: &str, url: &str) {
+        if let Some(p) = self.panes.iter().find(|p| p.session_id == session_id) {
+            let pane = p.pane;
+            self.dock.on_handoff_suspended(session_id, pane, reason, url);
+            let _ = self.arbiter.set_lease(
+                session_id,
+                LeaseState::HandoffSuspended {
+                    reason: reason.to_string(),
+                },
+            );
+        }
+    }
+
+    /// 人类释放接管：销毁浮窗并发出 `handoff.release`。
+    pub fn release_handoff(&mut self, session_id: &str) -> Option<DockAction> {
+        let action = self.dock.release(session_id)?;
+        let _ = self.arbiter.set_lease(session_id, LeaseState::HumanOwned);
+        let _ = self.arbiter.set_render(session_id, RenderState::AttachedVisible);
+        Some(action)
+    }
+
+    /// 外部逃生舱：转发系统默认浏览器并冷驱逐该会话。
+    pub fn escape_to_external(&mut self, session_id: &str) -> Option<DockAction> {
+        let action = self.dock.escape_to_external(session_id)?;
+        let _ = self.arbiter.evict_cold(session_id);
+        self.palette.set_state(session_id, PaletteState::ColdEvicted);
+        if let Some(p) = self.panes.iter().find(|p| p.session_id == session_id) {
+            self.scheduler.set_visible(p.pane.0, false);
+        }
+        Some(action)
+    }
+
+    /// 显式冷驱逐：隐藏窗格并更新命令面板状态。
+    pub fn evict_cold(&mut self, session_id: &str) -> bool {
+        if self.arbiter.evict_cold(session_id).is_none() {
+            return false;
+        }
+        self.palette.set_state(session_id, PaletteState::ColdEvicted);
+        if let Some(p) = self.panes.iter().find(|p| p.session_id == session_id) {
+            self.scheduler.set_visible(p.pane.0, false);
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +396,64 @@ mod tests {
         assert_eq!(normalize_origin("https://a.example:443/p").as_deref(), Some("https://a.example"));
         assert_eq!(normalize_origin("http://a.example:80").as_deref(), Some("http://a.example"));
         assert_eq!(normalize_origin("not a url"), None);
+    }
+
+    #[test]
+    fn shell_session_wires_handoff_delegate_and_palette() {
+        let mut s = ShellSession::new(Rect::new(0.0, 0.0, 1000.0, 800.0));
+        // 打开人类窗格：侧边分屏 + 调度器登记
+        let p2 = s.open_pane("human-s1", "https://docs.rs/servo", "Servo 文档", "human");
+        assert_eq!(s.layout().len(), 2);
+        assert_eq!(s.tick(0.0), vec![1, p2.0]);
+        assert_eq!(s.arbiter.in_use(), 1024);
+
+        // 一键派生后台 Agent 分屏
+        let task = s.delegate_to_agent("a7", "渲染管线");
+        assert_eq!(s.layout().len(), 3);
+        assert_eq!(s.panes.len(), 3);
+        assert_eq!(s.arbiter.in_use(), 2048);
+        assert_eq!(s.arbiter.get(&task.session_id).unwrap().lease, LeaseState::AgentOwned { agent_id: "a7".into() });
+
+        // 命令面板模糊检索活跃会话
+        s.palette.set_query("servo");
+        assert_eq!(s.palette.results().len(), 1);
+        assert_eq!(s.palette.selected().unwrap().session_id, "human-s1");
+        s.palette.set_query("渲染");
+        assert_eq!(s.palette.selected().unwrap().session_id, task.session_id);
+
+        // Handoff-Suspended → 接管浮窗 + 租约挂起
+        s.on_handoff_suspended(&task.session_id, "egress blocked", "https://evil.example/x");
+        assert_eq!(s.dock.entries().len(), 1);
+        assert!(s.dock.entries()[0].highlighted);
+        assert!(matches!(
+            s.arbiter.get(&task.session_id).unwrap().lease,
+            LeaseState::HandoffSuspended { .. }
+        ));
+
+        // 人类释放接管 → handoff.release + 恢复 Human-Owned
+        let act = s.release_handoff(&task.session_id).unwrap();
+        assert_eq!(act, DockAction::HandoffRelease { session_id: task.session_id.clone() });
+        assert!(s.dock.entries().is_empty());
+        assert_eq!(s.arbiter.get(&task.session_id).unwrap().lease, LeaseState::HumanOwned);
+
+        // 再次挂起后走外部逃生舱 → OpenExternalBrowser + 冷驱逐 + 面板标记 ColdEvicted
+        s.on_handoff_suspended(&task.session_id, "cloudflare challenge", "https://challenge.example/");
+        let act = s.escape_to_external(&task.session_id).unwrap();
+        assert_eq!(
+            act,
+            DockAction::OpenExternalBrowser {
+                session_id: task.session_id.clone(),
+                url: "https://challenge.example/".to_string()
+            }
+        );
+        assert!(s.dock.is_blocked_external(&task.session_id));
+        assert!(s.arbiter.evicted().iter().any(|r| r.session_id == task.session_id));
+        s.palette.set_query(&task.session_id);
+        assert_eq!(s.palette.selected().unwrap().state, PaletteState::ColdEvicted);
+
+        // 显式冷驱逐人类窗格：隐藏后不再参与帧调度
+        assert!(s.evict_cold("human-s1"));
+        let due = s.tick(1000.0);
+        assert!(!due.contains(&p2.0), "evicted pane must not be scheduled: {due:?}");
     }
 }

@@ -190,6 +190,10 @@ impl SplitDelegate {
     pub fn tiling(&self) -> &Tiling {
         &self.tiling
     }
+
+    pub fn tiling_mut(&mut self) -> &mut Tiling {
+        &mut self.tiling
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +275,10 @@ impl MemoryArbiter {
 
     pub fn sessions(&self) -> &[SessionMem] {
         &self.sessions
+    }
+
+    pub fn get(&self, session_id: &str) -> Option<&SessionMem> {
+        self.sessions.iter().find(|s| s.session_id == session_id)
     }
 
     pub fn evicted(&self) -> &[EvictedSessionRecord] {
@@ -457,6 +465,13 @@ impl CommandPalette {
     pub fn set_query(&mut self, query: &str) {
         self.query = query.to_string();
         self.selected = 0;
+    }
+
+    /// 更新某会话在面板中的状态（活跃 / 冷驱逐）。
+    pub fn set_state(&mut self, session_id: &str, state: PaletteState) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.session_id == session_id) {
+            e.state = state;
+        }
     }
 
     pub fn query(&self) -> &str {

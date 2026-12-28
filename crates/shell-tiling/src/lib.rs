@@ -3,8 +3,10 @@
 //! 三段式坐标：`WebView` 设备像素（Device px）↔ 主窗口平铺窗格矩形（Window px）↔
 //! 操作系统屏幕绝对坐标（Screen px，含多显示器原点与 DPR）。
 
+use serde::{Deserialize, Serialize};
+
 /// 矩形（坐标系由调用方决定：Window px / Screen px / Device px）。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -27,11 +29,11 @@ impl Rect {
 }
 
 /// 窗格标识。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
 
 /// 分割方向：`Horizontal` = 左右并排（沿 x 切），`Vertical` = 上下堆叠（沿 y 切）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Axis {
     Horizontal,
     Vertical,
@@ -47,7 +49,7 @@ pub enum Direction {
 }
 
 /// 二叉树平铺节点。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Node {
     Leaf(PaneId),
     Split {
@@ -59,7 +61,7 @@ pub enum Node {
 }
 
 /// 二叉树平铺布局引擎。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tiling {
     pub root: Node,
     pub focused: PaneId,
@@ -144,6 +146,16 @@ impl Tiling {
     pub fn resize_focused(&mut self, delta: f64) {
         let focused = self.focused;
         resize_node(&mut self.root, focused, delta);
+    }
+
+    /// 工作区持久化：平铺树 + 焦点 + 下一个窗格 id 序列化为 JSON。
+    pub fn save_json(&self) -> String {
+        serde_json::to_string(self).expect("serialize tiling")
+    }
+
+    /// 从 JSON 恢复工作区；格式非法返回 `None`。
+    pub fn load_json(json: &str) -> Option<Self> {
+        serde_json::from_str(json).ok()
     }
 }
 
@@ -433,5 +445,24 @@ mod tests {
         // 反向：屏幕点 → 设备像素
         let back = t.screen_to_device_rect(screen);
         assert!(close(back.x, 100.0) && close(back.y, 200.0) && close(back.w, 120.0) && close(back.h, 24.0));
+    }
+
+    #[test]
+    fn workspace_persistence_roundtrip() {
+        let mut t = Tiling::new(PaneId(1));
+        let p2 = t.split_focused(Axis::Horizontal, 0.4);
+        let p3 = t.split_focused(Axis::Vertical, 0.6);
+        t.focus_direction(Direction::Left, Rect::new(0.0, 0.0, 1000.0, 800.0));
+        t.resize_focused(0.05);
+        let json = t.save_json();
+        let loaded = Tiling::load_json(&json).expect("load tiling");
+        assert_eq!(loaded.focused, t.focused);
+        let win = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        assert_eq!(loaded.layout(win), t.layout(win));
+        // 恢复后继续分割不会与已有窗格 id 冲突
+        let mut loaded = loaded;
+        let p4 = loaded.split_focused(Axis::Horizontal, 0.5);
+        assert!(p4 != p2 && p4 != p3 && p4 != PaneId(1));
+        assert!(Tiling::load_json("not json").is_none());
     }
 }

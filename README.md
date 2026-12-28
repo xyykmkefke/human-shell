@@ -1,7 +1,7 @@
 # human-shell · 工作文件夹
 
 > **项目二**：去标签化零拷贝原生桌面工作台与宿主外壳
-> **状态**：已立项（v3.4）·　**启动条件：Gate 0 通过**（Gate 0 已含「最小版 human-shell」）　|　**Gate 2 第 1 项 ◑ 进行中**（2026-12-28）：平台无关核心逻辑（三段式坐标 / 平铺 / IME 状态机 / 页内查找 / `<select>` 浮层 / 逐 WebView 帧调度器 / Keychain 来源绑定）已落盘并通过单元测试，详 [`docs/gate2-探针清单.md`](docs/gate2-探针清单.md)；真实 macOS 拼音 / Linux `fcitx5`/`ibus` 矩阵与 winit/servo 壳层接线待对应平台　|　**Gate 3（`human-shell` 侧）◑ 平台无关核心通过**（2026-12-28）：`Handoff Dock` 接管/外部逃生舱、`Split & Delegate`、租约感知 `Cold-Evicted` 内存仲裁与背压，详 [`docs/gate3-探针清单.md`](docs/gate3-探针清单.md)
+> **状态**：已立项（v3.4）·　**启动条件：Gate 0 通过**（Gate 0 已含「最小版 human-shell」）　|　**Gate 2 第 1 项 ◑ 进行中**（2026-12-28）：平台无关核心逻辑（三段式坐标 / 平铺 / IME 状态机 / 页内查找 / `<select>` 浮层 / 逐 WebView 帧调度器 / Keychain 来源绑定）已落盘并通过单元测试，详 [`docs/gate2-探针清单.md`](docs/gate2-探针清单.md)；真实 macOS 拼音 / Linux `fcitx5`/`ibus` 矩阵与 winit/servo 壳层接线待对应平台　|　**Gate 3（`human-shell` 侧）◑ 平台无关核心通过**（2026-12-28）：`Handoff Dock` 接管/外部逃生舱、`Split & Delegate`、租约感知 `Cold-Evicted` 内存仲裁与背压、工作区布局持久化、`ShellSession` ↔ `shell-compositor` 合成面与 GPU Fence 接线，详 [`docs/gate3-探针清单.md`](docs/gate3-探针清单.md)
 > **立项书**：[立项说明书.md](立项说明书.md)　|　总书：[co-driving-browser/00-总书/个人人机共驾浏览器集群-立项总书-v3.4.md](https://github.com/xyykmkefke/co-driving-browser/blob/main/00-总书/个人人机共驾浏览器集群-立项总书-v3.4.md)
 
 - **交付形态**：集群主可执行程序（静态链接 `servo-core` 主进程库，启动时经继承的匿名 `socketpair` 接收唯一 `Human` 能力令牌）
@@ -28,7 +28,7 @@ crates/shell-app       # 逐 WebView 帧调度器（聚焦 60fps / 非聚焦 20f
 docs/gate2-探针清单.md  # S1–S7 通过；S8（macOS 拼音 / Linux fcitx5/ibus 矩阵）与 S9（winit/servo 壳层接线）待对应平台
 ```
 
-`build.bat test --workspace`：21 个单元测试全过（shell-app 4、shell-compositor 3、shell-hud 5、shell-ime 3、shell-tiling 3、shell-widgets 3）。
+`build.bat test --workspace`：23 个单元测试全过（shell-app 5、shell-compositor 3、shell-hud 5、shell-ime 3、shell-tiling 4、shell-widgets 3）。
 
 ## 已落盘（Gate 3 `human-shell` 侧平台无关核心，2026-12-28）
 
@@ -37,9 +37,10 @@ crates/shell-hud       # HandoffDock（接管浮窗 + 外部逃生舱 + Blocked-
                        # SplitDelegate（一键派生 Agent-Owned 会话 + 侧边分屏 + 进度/摘要回传）
                        # MemoryArbiter（租约感知 Cold-Evicted LRU 仲裁 + ResourceExhausted 背压 + EvictedSessionRecord < 1KB）
                        # CommandPalette（模糊检索活跃与冷驱逐会话）+ StyleSwitcher（Stylo 规则切换）+ TelemetryHud
-crates/shell-app       # ShellSession 无头壳层接线（平铺 + 帧调度 + 命令面板 + HandoffDock + SplitDelegate + MemoryArbiter）+ Keymap 全键盘平铺动作
+crates/shell-app       # ShellSession 无头壳层接线（平铺 + 帧调度 + 命令面板 + HandoffDock + SplitDelegate + MemoryArbiter + 合成面 attach/detach/present/wait_fence）+ Keymap 全键盘平铺动作
 crates/shell-compositor # SurfaceBudget（4K@2x 显存预算）/ HeadlessNoOp 回退 / 冷驱逐请求 / GPU Fence 排序
-docs/gate3-探针清单.md  # D1–D3、D5–D10 通过；D4（真实窗口 / 控制面联调）待对应平台
+crates/shell-tiling    # Tiling::save_json / load_json 工作区布局持久化
+docs/gate3-探针清单.md  # D1–D3、D5–D12 通过；D4（真实窗口 / 控制面联调）待对应平台
 ```
 
 ## 下一步

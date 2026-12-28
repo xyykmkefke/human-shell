@@ -10,3 +10,4 @@ shell-tiling = { path = "../shell-tiling" }
 shell-hud = { path = "../shell-hud" }
 shell-widgets = { path = "../shell-widgets" }
 shell-ime = { path = "../shell-ime" }
+shell-compositor = { path = "../shell-compositor" }

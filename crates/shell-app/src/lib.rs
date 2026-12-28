@@ -1,6 +1,7 @@
 //! shell-app — 逐 `WebView` 帧调度器（分级刷新率）、OS Keychain 来源绑定填充逻辑与
 //! 无头壳层会话接线（总书 2.2 / 2.3 / Gate 3）。
 
+use shell_compositor::{Compositor, SurfaceBudget, SurfaceSpec};
 use shell_hud::{
     CommandPalette, DelegatedTask, DockAction, EvictedSessionRecord, HandoffDock, LeaseState,
     MemoryArbiter, PaletteState, RenderState, SplitDelegate,
@@ -245,6 +246,7 @@ pub struct ShellSession {
     pub delegate: SplitDelegate,
     pub palette: CommandPalette,
     pub arbiter: MemoryArbiter,
+    pub compositor: Compositor,
     pub panes: Vec<PaneSession>,
     pub palette_open: bool,
     pub find_open: bool,
@@ -263,6 +265,7 @@ impl ShellSession {
             delegate: SplitDelegate::new(Tiling::new(PaneId(1))),
             palette: CommandPalette::new(),
             arbiter: MemoryArbiter::new(64 << 20),
+            compositor: Compositor::new(SurfaceBudget::default_4k2x()),
             panes: vec![PaneSession {
                 pane: PaneId(1),
                 session_id: "human-root".into(),
@@ -295,6 +298,7 @@ impl ShellSession {
                     LeaseState::HumanOwned,
                     1024,
                 );
+                let _ = self.compositor.attach(pane, self.surface_spec(), true);
                 self.panes.push(PaneSession {
                     pane,
                     session_id: sid,
@@ -310,6 +314,7 @@ impl ShellSession {
                     return false;
                 }
                 self.scheduler.set_visible(focused.0, false);
+                self.compositor.detach(focused);
                 self.panes.retain(|p| p.pane != focused);
                 self.scheduler.set_focused(self.delegate.tiling().focused.0);
                 true
@@ -350,6 +355,20 @@ impl ShellSession {
         self.delegate.tiling().layout(self.window)
     }
 
+    fn surface_spec(&self) -> SurfaceSpec {
+        SurfaceSpec::new(self.window.w.max(1.0) as u32, self.window.h.max(1.0) as u32, 2)
+    }
+
+    /// 合成提交：对活跃 `SurfmanOffscreen` 面插入 GPU Fence。
+    pub fn present(&mut self, pane: PaneId) -> Option<u64> {
+        self.compositor.present(pane)
+    }
+
+    /// 等待 GPU Fence 完成。
+    pub fn wait_fence(&mut self, fence_seq: u64) -> bool {
+        self.compositor.wait_fence(fence_seq)
+    }
+
     fn record(&self, session_id: &str, url: &str) -> EvictedSessionRecord {
         EvictedSessionRecord {
             session_id: session_id.to_string(),
@@ -384,6 +403,7 @@ impl ShellSession {
         let _ = self
             .arbiter
             .request_new_session(self.record(session_id, url), render, lease, 1024);
+        let _ = self.compositor.attach(pane, self.surface_spec(), owner == "human");
         self.panes.push(PaneSession {
             pane,
             session_id: session_id.to_string(),
@@ -420,6 +440,7 @@ impl ShellSession {
             },
             1024,
         );
+        let _ = self.compositor.attach(task.pane, self.surface_spec(), false);
         self.panes.push(PaneSession {
             pane: task.pane,
             session_id: task.session_id.clone(),
@@ -459,6 +480,7 @@ impl ShellSession {
         self.palette.set_state(session_id, PaletteState::ColdEvicted);
         if let Some(p) = self.panes.iter().find(|p| p.session_id == session_id) {
             self.scheduler.set_visible(p.pane.0, false);
+            self.compositor.detach(p.pane);
         }
         Some(action)
     }
@@ -471,6 +493,7 @@ impl ShellSession {
         self.palette.set_state(session_id, PaletteState::ColdEvicted);
         if let Some(p) = self.panes.iter().find(|p| p.session_id == session_id) {
             self.scheduler.set_visible(p.pane.0, false);
+            self.compositor.detach(p.pane);
         }
         true
     }
@@ -479,6 +502,7 @@ impl ShellSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shell_compositor::SurfaceBackend;
 
     #[test]
     fn frame_scheduler_tiered_refresh() {
@@ -626,5 +650,34 @@ mod tests {
         assert!(!s.palette_open);
         assert!(s.apply_action(Action::OpenFind));
         assert!(s.find_open);
+    }
+
+    #[test]
+    fn shell_session_compositor_surfaces_and_fences() {
+        let mut s = ShellSession::new(Rect::new(0.0, 0.0, 1000.0, 800.0));
+        let p2 = s.open_pane("human-s1", "https://docs.rs/servo", "Servo 文档", "human");
+        assert_eq!(s.compositor.active_count(), 1);
+        assert_eq!(s.compositor.surface(p2).unwrap().backend, SurfaceBackend::SurfmanOffscreen);
+
+        let task = s.delegate_to_agent("a7", "渲染管线");
+        assert_eq!(s.compositor.active_count(), 2);
+
+        // present 插入 GPU Fence，wait_fence 按序完成
+        let f1 = s.present(p2).unwrap();
+        let f2 = s.present(task.pane).unwrap();
+        assert_eq!((f1, f2), (1, 2));
+        assert!(s.wait_fence(f1));
+        assert!(s.wait_fence(f2));
+        assert!(!s.wait_fence(f2));
+
+        // 冷驱逐 → detach 释放显存
+        assert!(s.evict_cold("human-s1"));
+        assert_eq!(s.compositor.active_count(), 1);
+        assert!(s.compositor.surface(p2).is_none());
+
+        // 关闭窗格 → detach
+        s.focus(task.pane);
+        assert!(s.apply_action(Action::ClosePane));
+        assert_eq!(s.compositor.active_count(), 0);
     }
 }

@@ -79,6 +79,7 @@ dependencies = [
 name = "shell-app"
 version = "0.1.0"
 dependencies = [
+ "shell-compositor",
  "shell-hud",
  "shell-ime",
  "shell-tiling",
@@ -111,6 +112,10 @@ dependencies = [
 [[package]]
 name = "shell-tiling"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "shell-widgets"

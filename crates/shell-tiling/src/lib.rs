@@ -479,4 +479,102 @@ mod tests {
         assert!(p4 != p2 && p4 != p3 && p4 != PaneId(1));
         assert!(Tiling::load_json("not json").is_none());
     }
+
+    #[test]
+    fn four_pane_grid_partitions_window() {
+        let mut t = Tiling::new(PaneId(1));
+        let win = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        let p2 = t.split_focused(Axis::Horizontal, 0.5);
+        let p3 = t.split_focused(Axis::Vertical, 0.5);
+        assert!(t.focus_direction(Direction::Left, win));
+        assert_eq!(t.focused, PaneId(1));
+        let p4 = t.split_focused(Axis::Vertical, 0.5);
+        let panes = t.layout(win);
+        assert_eq!(panes.len(), 4);
+        let ids: Vec<PaneId> = panes.iter().map(|(id, _)| *id).collect();
+        for id in [PaneId(1), p2, p3, p4] {
+            assert!(ids.contains(&id), "missing pane {id:?}");
+        }
+        let mut area = 0.0;
+        for (i, (_, a)) in panes.iter().enumerate() {
+            assert!(a.x >= -1e-9 && a.y >= -1e-9);
+            assert!(a.x + a.w <= 1000.0 + 1e-9 && a.y + a.h <= 800.0 + 1e-9);
+            assert!(a.w > 0.0 && a.h > 0.0);
+            area += a.w * a.h;
+            for (_, b) in panes.iter().skip(i + 1) {
+                let ox = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+                let oy = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+                assert!(ox <= 1e-9 || oy <= 1e-9, "panes overlap: {a:?} {b:?}");
+            }
+        }
+        assert!(close(area, 1000.0 * 800.0));
+        // 每个窗格中心落在自身矩形内
+        for (_, r) in &panes {
+            let (cx, cy) = r.center();
+            assert!(r.contains(cx, cy));
+        }
+    }
+
+    #[test]
+    fn focus_direction_grid_and_edges() {
+        let mut t = Tiling::new(PaneId(1));
+        let win = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        t.split_focused(Axis::Horizontal, 0.5);
+        t.split_focused(Axis::Vertical, 0.5);
+        t.focus_direction(Direction::Left, win);
+        t.split_focused(Axis::Vertical, 0.5);
+        // 焦点在左下（p4）；按方向在 2×2 网格中移动
+        let p4 = t.focused;
+        assert!(t.focus_direction(Direction::Right, win));
+        let right = t.focused;
+        assert!(t.focus_direction(Direction::Up, win));
+        let top_right = t.focused;
+        assert!(t.focus_direction(Direction::Left, win));
+        let top_left = t.focused;
+        assert!(t.focus_direction(Direction::Down, win));
+        assert_eq!(t.focused, p4);
+        // 边界方向没有相邻窗格
+        assert!(!t.focus_direction(Direction::Left, win));
+        assert!(!t.focus_direction(Direction::Down, win));
+        // 向上回到左上、向右回到右上
+        assert!(t.focus_direction(Direction::Up, win));
+        assert_eq!(t.focused, top_left);
+        assert!(t.focus_direction(Direction::Right, win));
+        assert_eq!(t.focused, top_right);
+        assert!(t.focus_direction(Direction::Down, win));
+        assert_eq!(t.focused, right);
+    }
+
+    #[test]
+    fn close_until_single_and_none() {
+        let mut t = Tiling::new(PaneId(1));
+        let win = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        t.split_focused(Axis::Horizontal, 0.5);
+        t.split_focused(Axis::Vertical, 0.5);
+        assert_eq!(t.layout(win).len(), 3);
+        assert!(t.close_focused().is_some());
+        assert_eq!(t.layout(win).len(), 2);
+        assert!(t.close_focused().is_some());
+        assert_eq!(t.layout(win).len(), 1);
+        assert_eq!(t.close_focused(), None);
+        assert_eq!(t.layout(win).len(), 1);
+        assert_eq!(t.focused, PaneId(1));
+    }
+
+    #[test]
+    fn ratio_clamped_and_resize_persists() {
+        let mut t = Tiling::new(PaneId(1));
+        let win = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        t.split_focused(Axis::Horizontal, 0.01);
+        let panes = t.layout(win);
+        assert!(close(panes[0].1.w, 100.0));
+        t.resize_focused(-5.0);
+        let panes = t.layout(win);
+        assert!(close(panes[0].1.w, 100.0));
+        t.resize_focused(5.0);
+        let panes = t.layout(win);
+        assert!(close(panes[0].1.w, 900.0));
+        let loaded = Tiling::load_json(&t.save_json()).expect("load tiling");
+        assert_eq!(loaded.layout(win), panes);
+    }
 }

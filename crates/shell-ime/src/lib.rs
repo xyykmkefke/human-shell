@@ -222,4 +222,76 @@ mod tests {
         assert!((r.y - 100.0).abs() < 1e-9);
         assert!((r.w - 60.0).abs() < 1e-9 && (r.h - 12.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn candidate_rect_multiple_panes_and_zoom() {
+        let cases = [
+            (
+                Rect::new(0.0, 0.0, 800.0, 600.0),
+                1.0,
+                (0.0, 0.0),
+                1.0,
+                Rect::new(10.0, 20.0, 100.0, 20.0),
+                Rect::new(10.0, 20.0, 100.0, 20.0),
+            ),
+            (
+                Rect::new(800.0, 0.0, 800.0, 600.0),
+                2.0,
+                (0.0, 0.0),
+                1.25,
+                Rect::new(40.0, 60.0, 120.0, 24.0),
+                Rect::new(1025.0, 37.5, 75.0, 15.0),
+            ),
+            (
+                Rect::new(0.0, 400.0, 960.0, 540.0),
+                1.5,
+                (-1280.0, 200.0),
+                2.0,
+                Rect::new(300.0, 150.0, 60.0, 30.0),
+                Rect::new(-880.0, 1200.0, 80.0, 40.0),
+            ),
+        ];
+        for (pane, dpr, origin, scale, cursor, expected) in cases {
+            let t = PaneTransform::new(pane, dpr, origin, scale);
+            let ime = ImeBridge::new();
+            let r = ime.candidate_rect(cursor, &t);
+            assert!(
+                (r.x - expected.x).abs() < 1e-9
+                    && (r.y - expected.y).abs() < 1e-9
+                    && (r.w - expected.w).abs() < 1e-9
+                    && (r.h - expected.h).abs() < 1e-9,
+                "candidate rect {r:?} != {expected:?}"
+            );
+            // 反向变换回设备像素零偏移
+            let back = t.screen_to_device_rect(r);
+            assert!(
+                (back.x - cursor.x).abs() < 1e-9
+                    && (back.y - cursor.y).abs() < 1e-9
+                    && (back.w - cursor.w).abs() < 1e-9
+                    && (back.h - cursor.h).abs() < 1e-9,
+                "roundtrip {back:?} != {cursor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dead_key_edge_cases() {
+        assert_eq!(combine_dead_key('\u{00B4}', ""), "\u{00B4}");
+        assert_eq!(combine_dead_key('\u{00B4}', "abc"), "abc");
+        assert_eq!(combine_dead_key('~', "q"), "~q");
+        assert_eq!(combine_dead_key('\u{00A8}', "O"), "Ö");
+        assert_eq!(combine_dead_key('\u{00B8}', "C"), "Ç");
+        let mut ime = ImeBridge::new();
+        ime.handle(ImeEvent::Preedit {
+            text: "e".into(),
+            cursor: Some((1, 1)),
+        });
+        ime.on_dead_key('`');
+        assert_eq!(
+            ime.handle(ImeEvent::Commit("e".into())),
+            Some(ImeEvent::Commit("è".into()))
+        );
+        assert!(!ime.is_composing());
+        assert!(ime.state().dead_key.is_none());
+    }
 }

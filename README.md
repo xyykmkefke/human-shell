@@ -60,7 +60,7 @@ human-shell/
 
 ```bash
 # 单元/集成测试（WSL2 / Windows 均可；Windows 用 build.bat 包装 vcvars64）
-cargo test --offline --workspace -j 4          # 26 passed
+cargo test --offline --workspace -j 4          # 32 passed
 build.bat test --workspace                      # Windows
 
 # winit-smoke：真实窗口事件循环（WSL2 Xvfb + xdotool）
@@ -82,7 +82,7 @@ Windows 二进制：`D:/capy-build/winit-smoke-target/debug/winit-smoke.exe`、`
 | Gate 2 第 1 项 S8 | ◑ Linux `fcitx5` + `ibus` 通过；macOS 原生拼音待对应平台 | [`docs/gate2-探针清单.md`](docs/gate2-探针清单.md) |
 | Gate 3 D1–D14 | ☑ 本机已验证（WSL2 Xvfb + Windows 原生） | [`docs/gate3-探针清单.md`](docs/gate3-探针清单.md) |
 
-- **测试规模**：`cargo test --workspace` 26 passed（shell-app 6、shell-compositor 3、shell-hud 6、shell-ime 3、shell-tiling 4、shell-widgets 4；含 `hud_state_snapshot` / `widgets_state_snapshot` 两个确定性快照测试）；Windows 与 WSL2 Linux 一致。
+- **测试规模**：`cargo test --workspace` 32 passed（shell-app 6、shell-compositor 3、shell-hud 6、shell-ime 5、shell-tiling 8、shell-widgets 4；含 `hud_state_snapshot` / `widgets_state_snapshot` 两个确定性快照测试）；Windows 与 WSL2 Linux 一致。
 - **CI**：`linux-tests.yml`（`cargo test --workspace --locked` + `tools/winit-smoke` `cargo check --locked`）、`macos-tests.yml`（同上，macOS runner）。
 - **实跑记录**：`tools/winit-smoke`（WSL2 `frames=3113051 fences_ok=3113051`、Windows `frames=347168 fences_ok=347168`、`APP_EXIT=0`）；Windows + MCP + servo-bridge：`navigate title="Winit Shell E2E"`、13 节点、`password=[REDACTED]`、Handoff Dock `highlight_pixels=7440 total_pixels=97200`、`handoff.release released=true was_suspended=true`；`tools/shell-servo-smoke` 4 窗格 GPU 合成 pass 两次一致（`composite_red=119561 composite_green=120000 composite_blue=120000 composite_yellow=120000`、`gl_fences_ok=1161/1221`、`APP_EXIT=0`）。
 

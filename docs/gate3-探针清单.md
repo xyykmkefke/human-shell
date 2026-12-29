@@ -55,7 +55,7 @@ shell-widgets    4 passed  (find_in_page_next_prev_wrap, select_popup_navigation
 
 **Linux 跨平台复测（WSL2 Ubuntu 24.04，2026-12-28）**：`cargo test --workspace` → 24 passed / 0 failed（与 Windows 一致）；2026-12-29 新增 2 个状态快照测试（`shell-hud::hud_state_snapshot`：HandoffDock 条目/Blocked-External + CommandPalette 模糊检索结果与选中项 + StyleSwitcher 全局/逐窗格 + TelemetryHud 内存占比的确定性 JSON 快照；`shell-widgets::widgets_state_snapshot`：FindState 指示器 `2/3` + SelectPopup/ContextMenu 跳过 disabled 与确认 + SimpleDialog prompt 输入 + ColorPicker 取消恢复 + Tooltip + FilePicker 多选 的确定性 JSON 快照）后 WSL2 复跑 **26 passed / 0 failed**。
 
-**macOS CI（`macos-tests`，run 52452756487，`macos-latest`，2026-12-29）**：`cargo test --workspace --locked` → **success**（22s）；Linux CI `linux-tests` 亦通过。
+**macOS CI（`macos-tests`，run 52452756487 与 52454213582，`macos-latest`，2026-12-29）**：`cargo test --workspace --locked` → **success**（22s / 20s，后者含 2 个状态快照测试）；Linux CI `linux-tests`（run 52454213587）亦 **success**（32s）。
 
 **落盘代码**：`crates/shell-hud/src/lib.rs`（`HandoffDock` / `SplitDelegate` / `MemoryArbiter` / `EvictedSessionRecord` / `CommandPalette` / `StyleSwitcher` / `TelemetryHud`）、`crates/shell-app/src/lib.rs`（`ShellSession` 无头壳层接线 + 合成面 attach/detach/present/wait_fence）、`crates/shell-compositor/src/lib.rs`（`SurfaceBudget` / `Compositor` / GPU Fence）、`crates/shell-tiling/src/lib.rs`（`Tiling::save_json` / `load_json` 工作区持久化）。
 

@@ -28,7 +28,7 @@ crates/shell-app       # 逐 WebView 帧调度器（聚焦 60fps / 非聚焦 20f
 docs/gate2-探针清单.md  # S1–S7、S9 本机可验证部分通过（tools/shell-servo-smoke 直接 RenderingContext 接线 + 真实 GL Fence + 4 窗格 GPU 合成 pass，WSL2 Xvfb 与 Windows 原生 WGL 均实跑）；S8 Linux fcitx5 + ibus 部分通过（WSL2 Xvfb + fcitx5 pinyin / ibus-libpinyin），macOS 拼音待对应平台
 ```
 
-`build.bat test --workspace`：26 个单元测试全过（shell-app 6、shell-compositor 3、shell-hud 6、shell-ime 3、shell-tiling 4、shell-widgets 4；含 2 个确定性状态快照测试 `hud_state_snapshot` / `widgets_state_snapshot`）；Linux CI（`linux-tests`）与 macOS CI（`macos-tests`，run 52452756487）均通过。
+`build.bat test --workspace`：26 个单元测试全过（shell-app 6、shell-compositor 3、shell-hud 6、shell-ime 3、shell-tiling 4、shell-widgets 4；含 2 个确定性状态快照测试 `hud_state_snapshot` / `widgets_state_snapshot`）；Linux CI（`linux-tests`，run 52454213587）与 macOS CI（`macos-tests`，run 52454213582）均通过。
 
 ## 已落盘（Gate 3 `human-shell` 侧平台无关核心，2026-12-28）
 

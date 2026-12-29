@@ -59,7 +59,7 @@ impl ImeBridge {
                     text: self.state.preedit.clone(),
                     cursor,
                 })
-            },
+            }
             ImeEvent::Commit(text) => {
                 self.state.composing = false;
                 self.state.preedit.clear();
@@ -70,13 +70,13 @@ impl ImeBridge {
                     text
                 };
                 Some(ImeEvent::Commit(text))
-            },
+            }
             ImeEvent::Dismissed => {
                 self.state.composing = false;
                 self.state.preedit.clear();
                 self.state.cursor = None;
                 Some(ImeEvent::Dismissed)
-            },
+            }
         }
     }
 
@@ -192,13 +192,25 @@ mod tests {
     fn dead_key_compat() {
         let mut ime = ImeBridge::new();
         ime.on_dead_key('\u{00B4}');
-        assert_eq!(ime.handle(ImeEvent::Commit("e".into())), Some(ImeEvent::Commit("é".into())));
+        assert_eq!(
+            ime.handle(ImeEvent::Commit("e".into())),
+            Some(ImeEvent::Commit("é".into()))
+        );
         ime.on_dead_key('~');
-        assert_eq!(ime.handle(ImeEvent::Commit("N".into())), Some(ImeEvent::Commit("Ñ".into())));
+        assert_eq!(
+            ime.handle(ImeEvent::Commit("N".into())),
+            Some(ImeEvent::Commit("Ñ".into()))
+        );
         ime.on_dead_key('^');
-        assert_eq!(ime.handle(ImeEvent::Commit("x".into())), Some(ImeEvent::Commit("^x".into())));
+        assert_eq!(
+            ime.handle(ImeEvent::Commit("x".into())),
+            Some(ImeEvent::Commit("^x".into()))
+        );
         // dead key 只生效一次
-        assert_eq!(ime.handle(ImeEvent::Commit("e".into())), Some(ImeEvent::Commit("e".into())));
+        assert_eq!(
+            ime.handle(ImeEvent::Commit("e".into())),
+            Some(ImeEvent::Commit("e".into()))
+        );
     }
 
     #[test]

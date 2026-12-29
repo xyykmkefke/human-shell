@@ -32,7 +32,7 @@ impl FindState {
     }
 
     /// 下一个匹配（循环回绕）。
-    pub fn next(&mut self) -> Option<(usize, usize)> {
+    pub fn next_match(&mut self) -> Option<(usize, usize)> {
         if self.matches.is_empty() {
             return None;
         }
@@ -65,8 +65,14 @@ pub fn find_all(text: &str, query: &str) -> Vec<(usize, usize)> {
         return Vec::new();
     }
     let hay: Vec<char> = text.chars().collect();
-    let needle: Vec<char> = query.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
-    let hay_lower: Vec<char> = hay.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let needle: Vec<char> = query
+        .chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+    let hay_lower: Vec<char> = hay
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i + needle.len() <= hay_lower.len() {
@@ -313,7 +319,7 @@ impl ColorPicker {
             Some(v) => {
                 self.value = v;
                 true
-            },
+            }
             None => false,
         }
     }
@@ -415,9 +421,9 @@ mod tests {
         assert_eq!(f.count(), 3);
         assert_eq!(f.indicator(), "1/3");
         assert_eq!(f.current_match(), Some((0, 5)));
-        assert_eq!(f.next(), Some((12, 17)));
-        assert_eq!(f.next(), Some((21, 26)));
-        assert_eq!(f.next(), Some((0, 5))); // 回绕
+        assert_eq!(f.next_match(), Some((12, 17)));
+        assert_eq!(f.next_match(), Some((21, 26)));
+        assert_eq!(f.next_match(), Some((0, 5))); // 回绕
         assert_eq!(f.prev(), Some((21, 26)));
         // 中文查询
         f.set_query(text, "渲染管线");
@@ -427,15 +433,27 @@ mod tests {
         f.set_query(text, "不存在");
         assert_eq!(f.count(), 0);
         assert_eq!(f.indicator(), "0/0");
-        assert_eq!(f.next(), None);
+        assert_eq!(f.next_match(), None);
     }
 
     #[test]
     fn select_popup_navigation() {
         let opts = vec![
-            SelectOption { label: "A".into(), value: "a".into(), disabled: false },
-            SelectOption { label: "B".into(), value: "b".into(), disabled: true },
-            SelectOption { label: "C".into(), value: "c".into(), disabled: false },
+            SelectOption {
+                label: "A".into(),
+                value: "a".into(),
+                disabled: false,
+            },
+            SelectOption {
+                label: "B".into(),
+                value: "b".into(),
+                disabled: true,
+            },
+            SelectOption {
+                label: "C".into(),
+                value: "c".into(),
+                disabled: false,
+            },
         ];
         let mut p = SelectPopup::open(Rect::new(10.0, 20.0, 200.0, 24.0), opts, 0);
         assert!(p.open);
@@ -449,10 +467,22 @@ mod tests {
         assert!(!p.open);
         assert_eq!(p.selected, 2);
         // 取消保持原选中项
-        let mut p2 = SelectPopup::open(Rect::new(0.0, 0.0, 10.0, 10.0), vec![
-            SelectOption { label: "X".into(), value: "x".into(), disabled: false },
-            SelectOption { label: "Y".into(), value: "y".into(), disabled: false },
-        ], 0);
+        let mut p2 = SelectPopup::open(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            vec![
+                SelectOption {
+                    label: "X".into(),
+                    value: "x".into(),
+                    disabled: false,
+                },
+                SelectOption {
+                    label: "Y".into(),
+                    value: "y".into(),
+                    disabled: false,
+                },
+            ],
+            0,
+        );
         p2.move_highlight(1);
         p2.cancel();
         assert!(!p2.open);
@@ -466,9 +496,18 @@ mod tests {
         let mut menu = ContextMenu::open(
             Rect::new(5.0, 5.0, 120.0, 80.0),
             vec![
-                MenuItem { label: "复制".into(), enabled: true },
-                MenuItem { label: "粘贴".into(), enabled: false },
-                MenuItem { label: "检查".into(), enabled: true },
+                MenuItem {
+                    label: "复制".into(),
+                    enabled: true,
+                },
+                MenuItem {
+                    label: "粘贴".into(),
+                    enabled: false,
+                },
+                MenuItem {
+                    label: "检查".into(),
+                    enabled: true,
+                },
             ],
         );
         assert_eq!(menu.highlighted, 0);
@@ -518,7 +557,10 @@ mod tests {
         let mut fp2 = FilePicker::open(true, false);
         fp2.select("a.txt");
         fp2.select("b.txt");
-        assert_eq!(fp2.confirm(), Some(vec!["a.txt".to_string(), "b.txt".to_string()]));
+        assert_eq!(
+            fp2.confirm(),
+            Some(vec!["a.txt".to_string(), "b.txt".to_string()])
+        );
         let mut fp3 = FilePicker::open(true, true);
         assert_eq!(fp3.confirm(), None);
         fp3.cancel();
@@ -529,14 +571,26 @@ mod tests {
     fn widgets_state_snapshot() {
         let mut find = FindState::default();
         find.set_query("Servo servo SERVO", "servo");
-        find.next();
+        find.next_match();
 
         let mut select = SelectPopup::open(
             Rect::new(10.0, 20.0, 100.0, 80.0),
             vec![
-                SelectOption { label: "A".into(), value: "a".into(), disabled: false },
-                SelectOption { label: "B".into(), value: "b".into(), disabled: true },
-                SelectOption { label: "C".into(), value: "c".into(), disabled: false },
+                SelectOption {
+                    label: "A".into(),
+                    value: "a".into(),
+                    disabled: false,
+                },
+                SelectOption {
+                    label: "B".into(),
+                    value: "b".into(),
+                    disabled: true,
+                },
+                SelectOption {
+                    label: "C".into(),
+                    value: "c".into(),
+                    disabled: false,
+                },
             ],
             0,
         );
@@ -546,9 +600,18 @@ mod tests {
         let mut menu = ContextMenu::open(
             Rect::new(5.0, 5.0, 120.0, 80.0),
             vec![
-                MenuItem { label: "复制".into(), enabled: true },
-                MenuItem { label: "粘贴".into(), enabled: false },
-                MenuItem { label: "检查".into(), enabled: true },
+                MenuItem {
+                    label: "复制".into(),
+                    enabled: true,
+                },
+                MenuItem {
+                    label: "粘贴".into(),
+                    enabled: false,
+                },
+                MenuItem {
+                    label: "检查".into(),
+                    enabled: true,
+                },
             ],
         );
         menu.move_highlight(1);

@@ -56,7 +56,13 @@ impl HandoffDock {
     }
 
     /// 监听 `Handoff-Suspended` 事件：弹出高亮接管窗格并显示拦截原因。
-    pub fn on_handoff_suspended(&mut self, session_id: &str, pane: PaneId, reason: &str, url: &str) {
+    pub fn on_handoff_suspended(
+        &mut self,
+        session_id: &str,
+        pane: PaneId,
+        reason: &str,
+        url: &str,
+    ) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.session_id == session_id) {
             e.pane = pane;
             e.reason = reason.to_string();
@@ -79,7 +85,10 @@ impl HandoffDock {
 
     /// 人类完成操作按下释放键：销毁浮窗并发出 `handoff.release`。
     pub fn release(&mut self, session_id: &str) -> Option<DockAction> {
-        let idx = self.entries.iter().position(|e| e.session_id == session_id)?;
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| e.session_id == session_id)?;
         self.entries.remove(idx);
         let action = DockAction::HandoffRelease {
             session_id: session_id.to_string(),
@@ -90,7 +99,10 @@ impl HandoffDock {
 
     /// 外部逃生舱：一键转发至系统默认浏览器；原 Agent 任务标记 `Blocked-External`。
     pub fn escape_to_external(&mut self, session_id: &str) -> Option<DockAction> {
-        let idx = self.entries.iter().position(|e| e.session_id == session_id)?;
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| e.session_id == session_id)?;
         let entry = self.entries.remove(idx);
         self.blocked_external
             .push((session_id.to_string(), entry.url.clone()));
@@ -172,7 +184,12 @@ impl SplitDelegate {
     }
 
     /// 进度 / 摘要回传（`progress` 夹在 0.0..=1.0）。
-    pub fn update_progress(&mut self, session_id: &str, progress: f32, summary: Option<&str>) -> bool {
+    pub fn update_progress(
+        &mut self,
+        session_id: &str,
+        progress: f32,
+        summary: Option<&str>,
+    ) -> bool {
         let Some(t) = self.tasks.iter_mut().find(|t| t.session_id == session_id) else {
             return false;
         };
@@ -286,8 +303,10 @@ impl MemoryArbiter {
     }
 
     pub fn is_evictable(s: &SessionMem) -> bool {
-        matches!(s.render, RenderState::DetachedSemantic | RenderState::FrozenSuspended)
-            && matches!(s.lease, LeaseState::Unowned)
+        matches!(
+            s.render,
+            RenderState::DetachedSemantic | RenderState::FrozenSuspended
+        ) && matches!(s.lease, LeaseState::Unowned)
     }
 
     /// 登记一个已存在会话（不触发驱逐）。
@@ -314,19 +333,31 @@ impl MemoryArbiter {
     pub fn touch(&mut self, session_id: &str) {
         self.tick += 1;
         let tick = self.tick;
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
+        if let Some(s) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
             s.last_used = tick;
         }
     }
 
     pub fn set_render(&mut self, session_id: &str, render: RenderState) {
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
+        if let Some(s) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
             s.render = render;
         }
     }
 
     pub fn set_lease(&mut self, session_id: &str, lease: LeaseState) {
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
+        if let Some(s) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
             s.lease = lease;
         }
     }
@@ -381,7 +412,10 @@ impl MemoryArbiter {
 
     /// 显式人工接口 `session.evict_cold`（不经控制面自动仲裁）。
     pub fn evict_cold(&mut self, session_id: &str) -> Option<EvictedSessionRecord> {
-        let idx = self.sessions.iter().position(|s| s.session_id == session_id)?;
+        let idx = self
+            .sessions
+            .iter()
+            .position(|s| s.session_id == session_id)?;
         let s = self.sessions.remove(idx);
         self.evicted.push(s.record.clone());
         Some(s.record)
@@ -662,7 +696,12 @@ mod tests {
         assert!(!dock.is_blocked_external("s1"));
 
         // Cloudflare 挑战 / 强制 2FA：一键外部逃生舱
-        dock.on_handoff_suspended("s2", PaneId(3), "cloudflare challenge", "https://challenge.example/");
+        dock.on_handoff_suspended(
+            "s2",
+            PaneId(3),
+            "cloudflare challenge",
+            "https://challenge.example/",
+        );
         let act = dock.escape_to_external("s2").unwrap();
         assert_eq!(
             act,
@@ -696,7 +735,9 @@ mod tests {
         assert!(task.session_id.contains("a7"));
 
         // 侧边分屏：源窗格在左，派生窗格在右，各占一半
-        let panes = sd.tiling().layout(shell_tiling::Rect::new(0.0, 0.0, 1000.0, 800.0));
+        let panes = sd
+            .tiling()
+            .layout(shell_tiling::Rect::new(0.0, 0.0, 1000.0, 800.0));
         assert_eq!(panes.len(), 2);
         let src = panes.iter().find(|(id, _)| *id == PaneId(1)).unwrap().1;
         let new = panes.iter().find(|(id, _)| *id == task.pane).unwrap().1;
@@ -716,26 +757,53 @@ mod tests {
         let task2 = sd.delegate("a7", "https://servo.org/");
         assert_ne!(task2.session_id, task.session_id);
         assert_ne!(task2.pane, task.pane);
-        assert_eq!(sd.tiling().layout(shell_tiling::Rect::new(0.0, 0.0, 1000.0, 800.0)).len(), 3);
+        assert_eq!(
+            sd.tiling()
+                .layout(shell_tiling::Rect::new(0.0, 0.0, 1000.0, 800.0))
+                .len(),
+            3
+        );
     }
 
     #[test]
     fn lease_aware_cold_eviction_and_backpressure() {
         let mut arb = MemoryArbiter::new(1000);
-        arb.add_session(record("s1"), RenderState::AttachedVisible, LeaseState::HumanOwned, 300);
-        arb.add_session(record("s2"), RenderState::DetachedSemantic, LeaseState::Unowned, 300);
-        arb.add_session(record("s3"), RenderState::FrozenSuspended, LeaseState::Unowned, 300);
+        arb.add_session(
+            record("s1"),
+            RenderState::AttachedVisible,
+            LeaseState::HumanOwned,
+            300,
+        );
+        arb.add_session(
+            record("s2"),
+            RenderState::DetachedSemantic,
+            LeaseState::Unowned,
+            300,
+        );
+        arb.add_session(
+            record("s3"),
+            RenderState::FrozenSuspended,
+            LeaseState::Unowned,
+            300,
+        );
         arb.add_session(
             record("s4"),
             RenderState::DetachedSemantic,
-            LeaseState::AgentOwned { agent_id: "a7".into() },
+            LeaseState::AgentOwned {
+                agent_id: "a7".into(),
+            },
             100,
         );
         assert_eq!(arb.in_use(), 1000);
 
         // 新会话 200B：按 LRU 驱逐 s2（t=2），s1/s4 不可驱逐
-        arb.request_new_session(record("s5"), RenderState::AttachedVisible, LeaseState::HumanOwned, 200)
-            .unwrap();
+        arb.request_new_session(
+            record("s5"),
+            RenderState::AttachedVisible,
+            LeaseState::HumanOwned,
+            200,
+        )
+        .unwrap();
         assert_eq!(arb.evicted().len(), 1);
         assert_eq!(arb.evicted()[0].session_id, "s2");
         assert!(arb.sessions().iter().all(|s| s.session_id != "s2"));
@@ -744,7 +812,12 @@ mod tests {
 
         // 新会话 500B：仅剩 s3 可驱逐（300B），仍不足 → 背压错误，且不提交驱逐
         let err = arb
-            .request_new_session(record("s6"), RenderState::AttachedVisible, LeaseState::HumanOwned, 500)
+            .request_new_session(
+                record("s6"),
+                RenderState::AttachedVisible,
+                LeaseState::HumanOwned,
+                500,
+            )
             .unwrap_err();
         assert_eq!(
             err,
@@ -758,9 +831,17 @@ mod tests {
         assert!(arb.sessions().iter().any(|s| s.session_id == "s3"));
 
         // Handoff-Suspended 即使 Unowned 也不可驱逐
-        arb.set_lease("s3", LeaseState::HandoffSuspended { reason: "2fa".into() });
+        arb.set_lease(
+            "s3",
+            LeaseState::HandoffSuspended {
+                reason: "2fa".into(),
+            },
+        );
         assert!(!MemoryArbiter::is_evictable(
-            arb.sessions().iter().find(|s| s.session_id == "s3").unwrap()
+            arb.sessions()
+                .iter()
+                .find(|s| s.session_id == "s3")
+                .unwrap()
         ));
 
         // 显式人工接口 session.evict_cold
@@ -777,9 +858,24 @@ mod tests {
     #[test]
     fn command_palette_fuzzy_search_active_and_evicted() {
         let mut p = CommandPalette::new();
-        p.add("s1", "Servo 渲染管线文档", "https://docs.rs/servo", PaletteState::Active);
-        p.add("s2", "银行账户", "https://bank.example/account", PaletteState::ColdEvicted);
-        p.add("s3", "Servo 博客", "https://servo.org/blog", PaletteState::Active);
+        p.add(
+            "s1",
+            "Servo 渲染管线文档",
+            "https://docs.rs/servo",
+            PaletteState::Active,
+        );
+        p.add(
+            "s2",
+            "银行账户",
+            "https://bank.example/account",
+            PaletteState::ColdEvicted,
+        );
+        p.add(
+            "s3",
+            "Servo 博客",
+            "https://servo.org/blog",
+            PaletteState::Active,
+        );
 
         // 空查询：全部会话
         assert_eq!(p.results().len(), 3);
@@ -830,7 +926,10 @@ mod tests {
         sw.switch();
         assert_eq!(sw.for_pane(PaneId(1)), StyleRuleSet::PureReading);
         assert_eq!(sw.for_pane(PaneId(2)), StyleRuleSet::PureReading);
-        assert_eq!(StyleRuleSet::CodeDocsTwoColumn.label(), "code-docs-two-column");
+        assert_eq!(
+            StyleRuleSet::CodeDocsTwoColumn.label(),
+            "code-docs-two-column"
+        );
 
         let mut hud = TelemetryHud::new();
         assert_eq!(hud.memory_ratio(), 0.0);
@@ -856,13 +955,33 @@ mod tests {
             "egress: POST to non-whitelisted domain",
             "https://bank.example/transfer",
         );
-        dock.on_handoff_suspended("s2", PaneId(3), "cloudflare challenge", "https://challenge.example/");
+        dock.on_handoff_suspended(
+            "s2",
+            PaneId(3),
+            "cloudflare challenge",
+            "https://challenge.example/",
+        );
         dock.escape_to_external("s2");
 
         let mut pal = CommandPalette::new();
-        pal.add("s1", "Servo 渲染管线", "https://docs.rs/servo", PaletteState::Active);
-        pal.add("s2", "Cloudflare Challenge", "https://challenge.example/", PaletteState::ColdEvicted);
-        pal.add("s3", "Example Domain", "https://example.com", PaletteState::Active);
+        pal.add(
+            "s1",
+            "Servo 渲染管线",
+            "https://docs.rs/servo",
+            PaletteState::Active,
+        );
+        pal.add(
+            "s2",
+            "Cloudflare Challenge",
+            "https://challenge.example/",
+            PaletteState::ColdEvicted,
+        );
+        pal.add(
+            "s3",
+            "Example Domain",
+            "https://example.com",
+            PaletteState::Active,
+        );
         pal.set_query("servo");
         pal.next();
 

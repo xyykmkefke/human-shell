@@ -225,7 +225,10 @@ impl Keymap {
     }
 
     pub fn resolve(&self, chord: &str) -> Option<Action> {
-        self.bindings.iter().find(|(c, _)| c == chord).map(|(_, a)| *a)
+        self.bindings
+            .iter()
+            .find(|(c, _)| c == chord)
+            .map(|(_, a)| *a)
     }
 }
 
@@ -280,8 +283,8 @@ impl ShellSession {
 
     /// 保存工作区（平铺树 + 窗格会话元数据）为 JSON。
     pub fn save_workspace(&self) -> String {
-        let tiling: serde_json::Value =
-            serde_json::from_str(&self.delegate.tiling().save_json()).unwrap_or(serde_json::Value::Null);
+        let tiling: serde_json::Value = serde_json::from_str(&self.delegate.tiling().save_json())
+            .unwrap_or(serde_json::Value::Null);
         let panes: Vec<serde_json::Value> = self
             .panes
             .iter()
@@ -313,9 +316,21 @@ impl ShellSession {
                             Some(PaneSession {
                                 pane: PaneId(p.get("pane")?.as_u64()?),
                                 session_id: p.get("session_id")?.as_str()?.to_string(),
-                                url: p.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string(),
-                                title: p.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string(),
-                                owner: p.get("owner").and_then(|o| o.as_str()).unwrap_or("human").to_string(),
+                                url: p
+                                    .get("url")
+                                    .and_then(|u| u.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                title: p
+                                    .get("title")
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                owner: p
+                                    .get("owner")
+                                    .and_then(|o| o.as_str())
+                                    .unwrap_or("human")
+                                    .to_string(),
                             })
                         })
                         .collect()
@@ -398,7 +413,7 @@ impl ShellSession {
                     owner: "human".into(),
                 });
                 true
-            },
+            }
             Action::ClosePane => {
                 let focused = self.delegate.tiling().focused;
                 if self.delegate.tiling_mut().close_focused().is_none() {
@@ -409,7 +424,7 @@ impl ShellSession {
                 self.panes.retain(|p| p.pane != focused);
                 self.scheduler.set_focused(self.delegate.tiling().focused.0);
                 true
-            },
+            }
             Action::FocusLeft | Action::FocusDown | Action::FocusUp | Action::FocusRight => {
                 let dir = match action {
                     Action::FocusLeft => Direction::Left,
@@ -422,23 +437,23 @@ impl ShellSession {
                     self.scheduler.set_focused(self.delegate.tiling().focused.0);
                 }
                 moved
-            },
+            }
             Action::ResizeGrow => {
                 self.delegate.tiling_mut().resize_focused(0.05);
                 true
-            },
+            }
             Action::ResizeShrink => {
                 self.delegate.tiling_mut().resize_focused(-0.05);
                 true
-            },
+            }
             Action::TogglePalette => {
                 self.palette_open = !self.palette_open;
                 true
-            },
+            }
             Action::OpenFind => {
                 self.find_open = true;
                 true
-            },
+            }
         }
     }
 
@@ -447,7 +462,11 @@ impl ShellSession {
     }
 
     fn surface_spec(&self) -> SurfaceSpec {
-        SurfaceSpec::new(self.window.w.max(1.0) as u32, self.window.h.max(1.0) as u32, 2)
+        SurfaceSpec::new(
+            self.window.w.max(1.0) as u32,
+            self.window.h.max(1.0) as u32,
+            2,
+        )
     }
 
     /// 合成提交：对活跃 `SurfmanOffscreen` 面插入 GPU Fence。
@@ -477,10 +496,14 @@ impl ShellSession {
 
     /// 打开新窗格（侧边分屏）并登记调度器 / 命令面板 / 内存仲裁器。
     pub fn open_pane(&mut self, session_id: &str, url: &str, title: &str, owner: &str) -> PaneId {
-        let pane = self.delegate.tiling_mut().split_focused(Axis::Horizontal, 0.5);
+        let pane = self
+            .delegate
+            .tiling_mut()
+            .split_focused(Axis::Horizontal, 0.5);
         self.scheduler.register(pane.0);
         self.scheduler.set_focused(pane.0);
-        self.palette.add(session_id, title, url, PaletteState::Active);
+        self.palette
+            .add(session_id, title, url, PaletteState::Active);
         let (render, lease) = if owner == "human" {
             (RenderState::AttachedVisible, LeaseState::HumanOwned)
         } else {
@@ -494,7 +517,9 @@ impl ShellSession {
         let _ = self
             .arbiter
             .request_new_session(self.record(session_id, url), render, lease, 1024);
-        let _ = self.compositor.attach(pane, self.surface_spec(), owner == "human");
+        let _ = self
+            .compositor
+            .attach(pane, self.surface_spec(), owner == "human");
         self.panes.push(PaneSession {
             pane,
             session_id: session_id.to_string(),
@@ -522,7 +547,8 @@ impl ShellSession {
         let task = self.delegate.delegate(agent_id, selection);
         self.scheduler.register(task.pane.0);
         self.scheduler.set_focused(task.pane.0);
-        self.palette.add(&task.session_id, selection, "", PaletteState::Active);
+        self.palette
+            .add(&task.session_id, selection, "", PaletteState::Active);
         let _ = self.arbiter.request_new_session(
             self.record(&task.session_id, ""),
             RenderState::DetachedSemantic,
@@ -531,7 +557,9 @@ impl ShellSession {
             },
             1024,
         );
-        let _ = self.compositor.attach(task.pane, self.surface_spec(), false);
+        let _ = self
+            .compositor
+            .attach(task.pane, self.surface_spec(), false);
         self.panes.push(PaneSession {
             pane: task.pane,
             session_id: task.session_id.clone(),
@@ -546,7 +574,8 @@ impl ShellSession {
     pub fn on_handoff_suspended(&mut self, session_id: &str, reason: &str, url: &str) {
         if let Some(p) = self.panes.iter().find(|p| p.session_id == session_id) {
             let pane = p.pane;
-            self.dock.on_handoff_suspended(session_id, pane, reason, url);
+            self.dock
+                .on_handoff_suspended(session_id, pane, reason, url);
             self.arbiter.set_lease(
                 session_id,
                 LeaseState::HandoffSuspended {
@@ -560,7 +589,8 @@ impl ShellSession {
     pub fn release_handoff(&mut self, session_id: &str) -> Option<DockAction> {
         let action = self.dock.release(session_id)?;
         self.arbiter.set_lease(session_id, LeaseState::HumanOwned);
-        self.arbiter.set_render(session_id, RenderState::AttachedVisible);
+        self.arbiter
+            .set_render(session_id, RenderState::AttachedVisible);
         Some(action)
     }
 
@@ -568,7 +598,8 @@ impl ShellSession {
     pub fn escape_to_external(&mut self, session_id: &str) -> Option<DockAction> {
         let action = self.dock.escape_to_external(session_id)?;
         let _ = self.arbiter.evict_cold(session_id);
-        self.palette.set_state(session_id, PaletteState::ColdEvicted);
+        self.palette
+            .set_state(session_id, PaletteState::ColdEvicted);
         if let Some(p) = self.panes.iter().find(|p| p.session_id == session_id) {
             self.scheduler.set_visible(p.pane.0, false);
             self.compositor.detach(p.pane);
@@ -581,7 +612,8 @@ impl ShellSession {
         if self.arbiter.evict_cold(session_id).is_none() {
             return false;
         }
-        self.palette.set_state(session_id, PaletteState::ColdEvicted);
+        self.palette
+            .set_state(session_id, PaletteState::ColdEvicted);
         if let Some(p) = self.panes.iter().find(|p| p.session_id == session_id) {
             self.scheduler.set_visible(p.pane.0, false);
             self.compositor.detach(p.pane);
@@ -617,7 +649,7 @@ mod tests {
         s.set_focused(2);
         assert_eq!(s.tick(67.0), vec![2]); // 2 聚焦：67-50=17ms ≥ 16.67ms；1 非聚焦：67-34=33ms < 50ms
         assert_eq!(s.tick(84.0), vec![1, 2]); // 1：84-34=50ms；2：84-67=17ms
-        // 重新显示隐藏窗格：立即到期
+                                              // 重新显示隐藏窗格：立即到期
         s.set_visible(3, true);
         assert_eq!(s.tick(85.0), vec![3]);
     }
@@ -628,18 +660,35 @@ mod tests {
         assert!(kc.add("https://bank.example/login", "alice", "s3cret"));
         assert!(kc.add("http://localhost:8080/", "bob", "pw"));
         // 精确匹配（路径/查询/片段不影响 origin）
-        assert_eq!(kc.fill_for("https://bank.example/other?x=1").unwrap().username, "alice");
-        assert_eq!(kc.fill_for("HTTPS://Bank.Example:443/").unwrap().username, "alice");
+        assert_eq!(
+            kc.fill_for("https://bank.example/other?x=1")
+                .unwrap()
+                .username,
+            "alice"
+        );
+        assert_eq!(
+            kc.fill_for("HTTPS://Bank.Example:443/").unwrap().username,
+            "alice"
+        );
         // 换端口 / 换 scheme / 子域 → 不匹配
         assert!(kc.fill_for("https://bank.example:8443/").is_none());
         assert!(kc.fill_for("http://bank.example/").is_none());
         assert!(kc.fill_for("https://sub.bank.example/").is_none());
         // 非默认端口保留
-        assert_eq!(kc.fill_for("http://localhost:8080/x").unwrap().username, "bob");
+        assert_eq!(
+            kc.fill_for("http://localhost:8080/x").unwrap().username,
+            "bob"
+        );
         assert!(kc.fill_for("http://localhost:9090/x").is_none());
         // 规范化
-        assert_eq!(normalize_origin("https://a.example:443/p").as_deref(), Some("https://a.example"));
-        assert_eq!(normalize_origin("http://a.example:80").as_deref(), Some("http://a.example"));
+        assert_eq!(
+            normalize_origin("https://a.example:443/p").as_deref(),
+            Some("https://a.example")
+        );
+        assert_eq!(
+            normalize_origin("http://a.example:80").as_deref(),
+            Some("http://a.example")
+        );
         assert_eq!(normalize_origin("not a url"), None);
     }
 
@@ -657,7 +706,12 @@ mod tests {
         assert_eq!(s.layout().len(), 3);
         assert_eq!(s.panes.len(), 3);
         assert_eq!(s.arbiter.in_use(), 2048);
-        assert_eq!(s.arbiter.get(&task.session_id).unwrap().lease, LeaseState::AgentOwned { agent_id: "a7".into() });
+        assert_eq!(
+            s.arbiter.get(&task.session_id).unwrap().lease,
+            LeaseState::AgentOwned {
+                agent_id: "a7".into()
+            }
+        );
 
         // 命令面板模糊检索活跃会话
         s.palette.set_query("servo");
@@ -677,12 +731,24 @@ mod tests {
 
         // 人类释放接管 → handoff.release + 恢复 Human-Owned
         let act = s.release_handoff(&task.session_id).unwrap();
-        assert_eq!(act, DockAction::HandoffRelease { session_id: task.session_id.clone() });
+        assert_eq!(
+            act,
+            DockAction::HandoffRelease {
+                session_id: task.session_id.clone()
+            }
+        );
         assert!(s.dock.entries().is_empty());
-        assert_eq!(s.arbiter.get(&task.session_id).unwrap().lease, LeaseState::HumanOwned);
+        assert_eq!(
+            s.arbiter.get(&task.session_id).unwrap().lease,
+            LeaseState::HumanOwned
+        );
 
         // 再次挂起后走外部逃生舱 → OpenExternalBrowser + 冷驱逐 + 面板标记 ColdEvicted
-        s.on_handoff_suspended(&task.session_id, "cloudflare challenge", "https://challenge.example/");
+        s.on_handoff_suspended(
+            &task.session_id,
+            "cloudflare challenge",
+            "https://challenge.example/",
+        );
         let act = s.escape_to_external(&task.session_id).unwrap();
         assert_eq!(
             act,
@@ -692,14 +758,24 @@ mod tests {
             }
         );
         assert!(s.dock.is_blocked_external(&task.session_id));
-        assert!(s.arbiter.evicted().iter().any(|r| r.session_id == task.session_id));
+        assert!(s
+            .arbiter
+            .evicted()
+            .iter()
+            .any(|r| r.session_id == task.session_id));
         s.palette.set_query(&task.session_id);
-        assert_eq!(s.palette.selected().unwrap().state, PaletteState::ColdEvicted);
+        assert_eq!(
+            s.palette.selected().unwrap().state,
+            PaletteState::ColdEvicted
+        );
 
         // 显式冷驱逐人类窗格：隐藏后不再参与帧调度
         assert!(s.evict_cold("human-s1"));
         let due = s.tick(1000.0);
-        assert!(!due.contains(&p2.0), "evicted pane must not be scheduled: {due:?}");
+        assert!(
+            !due.contains(&p2.0),
+            "evicted pane must not be scheduled: {due:?}"
+        );
     }
 
     #[test]
@@ -724,9 +800,21 @@ mod tests {
         assert!(s.apply_action(Action::FocusLeft));
         assert_eq!(s.delegate.tiling().focused, PaneId(1));
         // 调整比例
-        let before = s.layout().iter().find(|(id, _)| *id == PaneId(1)).unwrap().1.w;
+        let before = s
+            .layout()
+            .iter()
+            .find(|(id, _)| *id == PaneId(1))
+            .unwrap()
+            .1
+            .w;
         assert!(s.apply_action(Action::ResizeGrow));
-        let after = s.layout().iter().find(|(id, _)| *id == PaneId(1)).unwrap().1.w;
+        let after = s
+            .layout()
+            .iter()
+            .find(|(id, _)| *id == PaneId(1))
+            .unwrap()
+            .1
+            .w;
         assert!(after > before, "ratio should grow: {before} -> {after}");
         // 垂直分割 + 关闭聚焦窗格
         assert!(s.apply_action(Action::SplitVertical));
@@ -772,7 +860,10 @@ mod tests {
         let mut s = ShellSession::new(Rect::new(0.0, 0.0, 1000.0, 800.0));
         let p2 = s.open_pane("human-s1", "https://docs.rs/servo", "Servo 文档", "human");
         assert_eq!(s.compositor.active_count(), 1);
-        assert_eq!(s.compositor.surface(p2).unwrap().backend, SurfaceBackend::SurfmanOffscreen);
+        assert_eq!(
+            s.compositor.surface(p2).unwrap().backend,
+            SurfaceBackend::SurfmanOffscreen
+        );
 
         let task = s.delegate_to_agent("a7", "渲染管线");
         assert_eq!(s.compositor.active_count(), 2);

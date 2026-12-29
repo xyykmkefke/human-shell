@@ -90,7 +90,7 @@ Windows 二进制：`D:/capy-build/winit-smoke-target/debug/winit-smoke.exe`、`
 
 - macOS 原生拼音（无 macOS 环境；S8 其余 Linux 部分已通过）。
 - 真实 GPU 硬件上的合成验证仅在 Windows 原生 WGL（surfman 真实驱动）实跑；WSL2 Xvfb 为 llvmpipe 软件 GL。
-- `cargo fmt --check` 既有格式差异未整体重排；clippy 剩 1 个 `FindState::next` 命名提示。
+- `cargo fmt --all -- --check` 0 差异、`cargo clippy --workspace --all-targets` 0 警告（`FindState::next` 改名 `next_match`）；CI 已加 `cargo fmt --check` 步骤。
 - 上游 Servo 0.9 无下载子系统、无 find-in-page API（见立项书 2.3），为 fork 新增工作项。
 
 ## 更新日志

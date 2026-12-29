@@ -176,7 +176,7 @@ fn layout_node(node: &Node, rect: Rect, out: &mut Vec<(PaneId, Rect)>) {
                     Rect::new(rect.x + w1, rect.y, rect.w - w1, rect.h),
                     out,
                 );
-            },
+            }
             Axis::Vertical => {
                 let h1 = rect.h * ratio;
                 layout_node(first, Rect::new(rect.x, rect.y, rect.w, h1), out);
@@ -185,7 +185,7 @@ fn layout_node(node: &Node, rect: Rect, out: &mut Vec<(PaneId, Rect)>) {
                     Rect::new(rect.x, rect.y + h1, rect.w, rect.h - h1),
                     out,
                 );
-            },
+            }
         },
     }
 }
@@ -201,12 +201,12 @@ fn split_node(node: &mut Node, target: PaneId, axis: Axis, ratio: f64, new_id: P
                 second: Box::new(Node::Leaf(new_id)),
             };
             true
-        },
+        }
         Node::Leaf(_) => false,
         Node::Split { first, second, .. } => {
-            split_node(first, target, axis, ratio, new_id) ||
-                split_node(second, target, axis, ratio, new_id)
-        },
+            split_node(first, target, axis, ratio, new_id)
+                || split_node(second, target, axis, ratio, new_id)
+        }
     }
 }
 
@@ -233,7 +233,7 @@ fn close_node(node: Node, target: PaneId, sibling_leaf: &mut Option<PaneId>) -> 
                 first: Box::new(close_node(*first, target, sibling_leaf)),
                 second: Box::new(close_node(*second, target, sibling_leaf)),
             }
-        },
+        }
     }
 }
 
@@ -268,7 +268,7 @@ fn resize_node(node: &mut Node, target: PaneId, delta: f64) -> bool {
             } else {
                 false
             }
-        },
+        }
     }
 }
 
@@ -277,7 +277,7 @@ fn contains_leaf(node: &Node, target: PaneId) -> bool {
         Node::Leaf(id) => *id == target,
         Node::Split { first, second, .. } => {
             contains_leaf(first, target) || contains_leaf(second, target)
-        },
+        }
     }
 }
 
@@ -420,12 +420,21 @@ mod tests {
                 let (sx, sy) = t.window_to_screen(wx, wy);
                 let (wx2, wy2) = t.screen_to_window(sx, sy);
                 let (dx2, dy2) = t.window_to_device(wx2, wy2);
-                assert!(close(dx, dx2) && close(dy, dy2), "roundtrip {dpr} {origin:?} {scale}");
+                assert!(
+                    close(dx, dx2) && close(dy, dy2),
+                    "roundtrip {dpr} {origin:?} {scale}"
+                );
                 // 复合路径与分段路径零偏移
                 let (sx2, sy2) = t.device_to_screen(dx, dy);
-                assert!(close(sx, sx2) && close(sy, sy2), "compose {dpr} {origin:?} {scale}");
+                assert!(
+                    close(sx, sx2) && close(sy, sy2),
+                    "compose {dpr} {origin:?} {scale}"
+                );
                 let (dx3, dy3) = t.screen_to_device(sx, sy);
-                assert!(close(dx, dx3) && close(dy, dy3), "inverse {dpr} {origin:?} {scale}");
+                assert!(
+                    close(dx, dx3) && close(dy, dy3),
+                    "inverse {dpr} {origin:?} {scale}"
+                );
             }
             // 设备像素尺寸
             let (dw, dh) = t.device_size();
@@ -444,7 +453,12 @@ mod tests {
         assert!(close(screen.w, 60.0) && close(screen.h, 12.0));
         // 反向：屏幕点 → 设备像素
         let back = t.screen_to_device_rect(screen);
-        assert!(close(back.x, 100.0) && close(back.y, 200.0) && close(back.w, 120.0) && close(back.h, 24.0));
+        assert!(
+            close(back.x, 100.0)
+                && close(back.y, 200.0)
+                && close(back.w, 120.0)
+                && close(back.h, 24.0)
+        );
     }
 
     #[test]

@@ -244,13 +244,22 @@ mod tests {
     fn budget_fallback_to_headless_and_cold_evict() {
         let spec = SurfaceSpec::uhd_4k_2x(2);
         let mut c = Compositor::new(SurfaceBudget::new(2 * spec.bytes(), 2));
-        assert_eq!(c.attach(PaneId(1), spec, true).unwrap(), SurfaceBackend::SurfmanOffscreen);
-        assert_eq!(c.attach(PaneId(2), spec, true).unwrap(), SurfaceBackend::SurfmanOffscreen);
+        assert_eq!(
+            c.attach(PaneId(1), spec, true).unwrap(),
+            SurfaceBackend::SurfmanOffscreen
+        );
+        assert_eq!(
+            c.attach(PaneId(2), spec, true).unwrap(),
+            SurfaceBackend::SurfmanOffscreen
+        );
         assert_eq!(c.active_count(), 2);
         assert_eq!(c.used_bytes(), 2 * spec.bytes());
 
         // 折叠窗格（不要求 GPU）→ 自动回退 HeadlessNoOp，不占显存
-        assert_eq!(c.attach(PaneId(3), spec, false).unwrap(), SurfaceBackend::HeadlessNoOp);
+        assert_eq!(
+            c.attach(PaneId(3), spec, false).unwrap(),
+            SurfaceBackend::HeadlessNoOp
+        );
         assert_eq!(c.headless_fallbacks(), &[PaneId(3)]);
         assert_eq!(c.used_bytes(), 2 * spec.bytes());
         assert_eq!(c.active_count(), 2);
@@ -263,7 +272,10 @@ mod tests {
         // 释放一个活跃面后，新窗格可正常合成
         assert_eq!(c.detach(PaneId(1)), Some(SurfaceBackend::SurfmanOffscreen));
         assert_eq!(c.active_count(), 1);
-        assert_eq!(c.attach(PaneId(4), spec, true).unwrap(), SurfaceBackend::SurfmanOffscreen);
+        assert_eq!(
+            c.attach(PaneId(4), spec, true).unwrap(),
+            SurfaceBackend::SurfmanOffscreen
+        );
         assert_eq!(c.used_bytes(), 2 * spec.bytes());
     }
 

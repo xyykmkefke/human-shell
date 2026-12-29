@@ -201,3 +201,28 @@ APP_EXIT=0
 ```
 
 **说明**：本机为 Windows，D4 的 Handoff Dock 浮窗为真实 winit 窗口（创建/映射/关闭），并用 surfman widget surface + GL 自绘内容（清屏 + 顶部/左侧高亮条，`gl.read_pixels` 回读校验：WSL2 Xvfb `highlight_pixels=4920 total_pixels=43200`、Windows 原生 `highlight_pixels=7440 total_pixels=97200`，`APP_EXIT=0`）。`tools/winit-smoke` 与 `tools/shell-servo-smoke` 均为独立 workspace，不影响主 workspace 的 24 个测试。`tools/shell-servo-smoke` 在壳层进程内直接创建真实 Servo `WebView` 并用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()`，`present` 到 `shell-compositor` 合成面并 `wait_fence` 完成 GPU Fence，回读红色页面像素 `red=477474`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`（无 panic/segfault）；Windows 原生（surfman WGL）同样实跑通过（`frames=7300 fences_ok=7301`、`red=478239`、`APP_EXIT=0`）；WSL2 追加真实 GL Fence 与 4 窗格 GPU 合成 pass（`gl_fences_ok=3540`、`composite_pixels=480000 composite_red=119377 composite_green=120000 composite_blue=120000 composite_yellow=120000`、`panes=5 active_surfaces=4`、`APP_EXIT=0`）；Windows 原生（surfman WGL，真实 GPU 驱动）重编后实跑 4 窗格 GPU 合成 pass 两次一致：`frames=1160/1220 fences_ok=1161/1221 gl_fences_ok=1161/1221 panes=5 active_surfaces=4 composite_pixels=480000 composite_red=119561 composite_green=120000 composite_blue=120000 composite_yellow=120000 title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`。
+
+**全量复跑（2026-12-29/30，fmt/clippy 后代码，WSL2 Ubuntu 24.04，Xvfb）**
+
+```text
+# tools/winit-smoke（重编后）
+./regression.sh（纯键位）        → 7 项 PASS，REGRESSION_EXIT=0
+WINIT_SMOKE_MCP=... ./regression.sh → 11 项 PASS（含 mcp navigate title="Winit Shell E2E"、handoff.release released=true、restored=true、dock renderer frames=），REGRESSION_EXIT=0
+# tools/shell-servo-smoke（重编后，CARGO_TARGET_DIR=/root/g0c/target-linux）
+[shell-servo-smoke] frames=5060 fences_ok=5060 gl_fences_ok=5060 panes=5 active_surfaces=4 pixels=480000 non_blank=480000 red=477474 composite_pixels=480000 composite_red=119377 composite_green=120000 composite_blue=120000 composite_yellow=120000 title="Shell Servo S9" load_status="Complete"
+APP_EXIT=0
+```
+
+**说明**：`winit-smoke` 与 `shell-servo-smoke` 均用 fmt 后的 `human-shell` crate 重编并实跑通过（日志 WSL `/root/g3/sec4b.log`、`/tmp/winit-reg-keys.log`、`/tmp/winit-reg-mcp.log`）。
+
+**Windows 原生复跑（2026-12-30，`D:/capy-build/` 重编后）**
+
+```text
+winit-smoke.exe（MCP + Handoff Dock，WINIT_SMOKE_MCP/BRIDGE/SPOOL）
+  → EXIT=0；frames=523674 fences_ok=523674 panes=3 active_surfaces=2；dock renderer frames=1 highlight_pixels=7440 total_pixels=97200；handoff.release released=true was_suspended=true restored=true；nodes=13 redacted=true leaked=false heading=true
+shell-servo-smoke.exe（surfman WGL，4 窗格 GPU 合成）
+  → EXIT=0；frames=4700 fences_ok=4701 gl_fences_ok=4701 panes=5 active_surfaces=4 pixels=480000 non_blank=480000 red=478239 composite_pixels=480000 composite_red=119561 composite_green=120000 composite_blue=120000 composite_yellow=120000 title="Shell Servo S9" load_status="Complete"
+```
+
+**说明**：Windows 侧 `winit-smoke.exe`（2026-12-30 02:45 重编）与 `shell-servo-smoke.exe`（03:02 重编）均为 fmt 后 `human-shell` crate 重编后实跑通过（日志 `C:/tmp/e2e-win-rerun2.log`）。
+

@@ -8,7 +8,8 @@ human-shell · 去标签化零拷贝原生桌面工作台与宿主外壳（项�
 
 - `shell-tiling` 新增 4 个测试：四窗格网格分区无重叠且面积守恒（`four_pane_grid_partitions_window`）、2×2 网格四向焦点与边界（`focus_direction_grid_and_edges`）、关闭到单窗格与 `None`（`close_until_single_and_none`）、比例夹取与持久化（`ratio_clamped_and_resize_persists`）。
 - `shell-ime` 新增 2 个测试：多窗格/缩放候选框零偏移与反向回环（`candidate_rect_multiple_panes_and_zoom`）、dead key 边界（`dead_key_edge_cases`）。
-- `cargo test --workspace`：32 passed（Linux / Windows）。
+- `cargo test --workspace`：34 passed（Linux / Windows）。
+- `shell-hud` 新增 2 个确定性测试：`command_palette_filtering_order_and_wrap`（空查询全量、大小写不敏感子序列匹配、URL 命中、无命中不越界、选中循环、状态更新）、`handoff_dock_multi_entry_state_snapshot`（多条目顺序快照、释放中间条目、外部逃生舱与 `blocked_external`、动作队列顺序与 drain）。
 
 ## v1.0.0 — 2026-12-29
 

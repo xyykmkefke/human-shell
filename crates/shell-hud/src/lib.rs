@@ -1064,4 +1064,163 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn command_palette_filtering_order_and_wrap() {
+        let mut pal = CommandPalette::new();
+        pal.add(
+            "s1",
+            "Servo 渲染管线",
+            "https://servo.org/docs",
+            PaletteState::Active,
+        );
+        pal.add(
+            "s2",
+            "Rust 异步运行时",
+            "https://docs.rs/tokio",
+            PaletteState::ColdEvicted,
+        );
+        pal.add(
+            "s3",
+            "离线阅读笔记",
+            "https://example.com/reading",
+            PaletteState::Active,
+        );
+        pal.add(
+            "s4",
+            "Servo 样式重排",
+            "https://servo.org/style",
+            PaletteState::ColdEvicted,
+        );
+
+        // 空查询：全部条目按加入顺序返回
+        let all: Vec<&str> = pal
+            .results()
+            .iter()
+            .map(|e| e.session_id.as_str())
+            .collect();
+        assert_eq!(all, ["s1", "s2", "s3", "s4"]);
+        assert_eq!(pal.selected().map(|e| e.session_id.as_str()), Some("s1"));
+
+        // 大小写不敏感子序列匹配；同分按加入顺序稳定排序
+        pal.set_query("SERVO");
+        let hits: Vec<&str> = pal
+            .results()
+            .iter()
+            .map(|e| e.session_id.as_str())
+            .collect();
+        assert_eq!(hits, ["s1", "s4"]);
+
+        // URL 命中：标题不匹配也能找到
+        pal.set_query("tokio");
+        let hits: Vec<&str> = pal
+            .results()
+            .iter()
+            .map(|e| e.session_id.as_str())
+            .collect();
+        assert_eq!(hits, ["s2"]);
+
+        pal.set_query("srv");
+        let hits: Vec<&str> = pal
+            .results()
+            .iter()
+            .map(|e| e.session_id.as_str())
+            .collect();
+        assert_eq!(hits, ["s1", "s4"]);
+
+        // 无命中：next/prev 不越界，selected 为 None
+        pal.set_query("zzz");
+        assert!(pal.results().is_empty());
+        pal.next();
+        pal.prev();
+        assert!(pal.selected().is_none());
+
+        // 选中项循环 + 状态更新
+        pal.set_query("servo");
+        pal.next();
+        assert_eq!(pal.selected().map(|e| e.session_id.as_str()), Some("s4"));
+        pal.next();
+        assert_eq!(pal.selected().map(|e| e.session_id.as_str()), Some("s1"));
+        pal.prev();
+        assert_eq!(pal.selected().map(|e| e.session_id.as_str()), Some("s4"));
+        pal.set_state("s4", PaletteState::Active);
+        assert_eq!(pal.results()[1].state, PaletteState::Active);
+        assert_eq!(pal.query(), "servo");
+    }
+
+    #[test]
+    fn handoff_dock_multi_entry_state_snapshot() {
+        let mut dock = HandoffDock::new();
+        dock.on_handoff_suspended(
+            "s1",
+            PaneId(1),
+            "egress: POST to non-whitelisted domain",
+            "https://bank.example/transfer",
+        );
+        dock.on_handoff_suspended(
+            "s2",
+            PaneId(2),
+            "cloudflare challenge",
+            "https://challenge.example/",
+        );
+        dock.on_handoff_suspended("s3", PaneId(3), "captcha", "https://captcha.example/");
+
+        let snapshot: Vec<(String, u64, bool)> = dock
+            .entries()
+            .iter()
+            .map(|e| (e.session_id.clone(), e.pane.0, e.highlighted))
+            .collect();
+        assert_eq!(
+            snapshot,
+            vec![
+                ("s1".to_string(), 1, true),
+                ("s2".to_string(), 2, true),
+                ("s3".to_string(), 3, true),
+            ]
+        );
+
+        // 释放中间条目不影响其余条目
+        assert_eq!(
+            dock.release("s2"),
+            Some(DockAction::HandoffRelease {
+                session_id: "s2".to_string()
+            })
+        );
+        assert_eq!(
+            dock.entries()
+                .iter()
+                .map(|e| e.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1", "s3"]
+        );
+        // 重复释放无动作
+        assert!(dock.release("s2").is_none());
+
+        // 外部逃生舱：从浮窗移除并记录 blocked_external
+        assert_eq!(
+            dock.escape_to_external("s3"),
+            Some(DockAction::OpenExternalBrowser {
+                session_id: "s3".to_string(),
+                url: "https://captcha.example/".to_string()
+            })
+        );
+        assert_eq!(dock.entries().len(), 1);
+        assert_eq!(dock.entries()[0].session_id, "s1");
+        assert!(dock.is_blocked_external("s3"));
+        assert!(!dock.is_blocked_external("s1"));
+        assert_eq!(
+            dock.blocked_external(),
+            &[("s3".to_string(), "https://captcha.example/".to_string())]
+        );
+        // 动作队列顺序固定，drain 后清空
+        let actions = dock.drain_actions();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(
+            actions[0],
+            DockAction::HandoffRelease {
+                session_id: "s2".to_string()
+            }
+        );
+        assert!(dock.drain_actions().is_empty());
+    }
 }

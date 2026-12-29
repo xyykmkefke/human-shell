@@ -509,7 +509,7 @@ impl ShellSession {
         self.delegate.tiling_mut().focused = pane;
         self.scheduler.set_focused(pane.0);
         if let Some(p) = self.panes.iter().find(|p| p.pane == pane) {
-            let _ = self.arbiter.touch(&p.session_id);
+            self.arbiter.touch(&p.session_id);
         }
     }
 
@@ -547,7 +547,7 @@ impl ShellSession {
         if let Some(p) = self.panes.iter().find(|p| p.session_id == session_id) {
             let pane = p.pane;
             self.dock.on_handoff_suspended(session_id, pane, reason, url);
-            let _ = self.arbiter.set_lease(
+            self.arbiter.set_lease(
                 session_id,
                 LeaseState::HandoffSuspended {
                     reason: reason.to_string(),
@@ -559,8 +559,8 @@ impl ShellSession {
     /// 人类释放接管：销毁浮窗并发出 `handoff.release`。
     pub fn release_handoff(&mut self, session_id: &str) -> Option<DockAction> {
         let action = self.dock.release(session_id)?;
-        let _ = self.arbiter.set_lease(session_id, LeaseState::HumanOwned);
-        let _ = self.arbiter.set_render(session_id, RenderState::AttachedVisible);
+        self.arbiter.set_lease(session_id, LeaseState::HumanOwned);
+        self.arbiter.set_render(session_id, RenderState::AttachedVisible);
         Some(action)
     }
 

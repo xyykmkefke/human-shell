@@ -42,6 +42,7 @@ crates/shell-compositor # SurfaceBudget（4K@2x 显存预算）/ HeadlessNoOp �
 crates/shell-tiling    # Tiling::save_json / load_json 工作区布局持久化
 crates/shell-app       # ShellSession::save_workspace / load_workspace（平铺树 + 窗格会话元数据）
 docs/gate3-探针清单.md  # D1–D14 通过（本机可验证部分）；D4 浮窗用 surfman widget surface + GL 自绘内容（WSL2/Windows 回读校验通过）；S9 4 窗格 GPU 合成 pass 在 Windows 原生 WGL（真实 GPU 驱动）实跑通过
+tools/winit-smoke/regression.sh  # 键位/命令面板/Handoff Dock 回归脚本（WSL2 Xvfb + xdotool；纯键位与 MCP 两种模式均 REGRESSION_EXIT=0）
 ```
 
 ## 下一步

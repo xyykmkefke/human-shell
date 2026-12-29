@@ -99,6 +99,31 @@ WINIT_SMOKE_SPOOL=/tmp/winit-smoke-spool ./target/debug/winit-smoke
 app_exit=0
 ```
 
+**键位/命令面板/Handoff Dock 回归脚本（`tools/winit-smoke/regression.sh`，WSL2 Xvfb + xdotool，2026-12-29）**
+
+```text
+cd /root/g3/human-shell/tools/winit-smoke
+./regression.sh                       # 纯键位回归（4s 退出）
+WINIT_SMOKE_MCP=/root/g3/servo-core/target/debug/browserd-mcp \
+WINIT_SMOKE_BRIDGE=/root/g0c/target-linux/debug/servo-bridge \
+WINIT_SMOKE_SPOOL=/tmp/winit-smoke-spool ./regression.sh   # 追加 MCP / Handoff Dock 断言（15s 退出）
+
+PASS: key Ctrl+Shift+H -> SplitHorizontal ok=true
+PASS: key Ctrl+Shift+V -> SplitVertical ok=true
+PASS: key Alt+H -> FocusLeft ok=true
+PASS: key Ctrl+Shift+P -> TogglePalette ok=true
+PASS: key Ctrl+Shift+W -> ClosePane ok=true
+PASS: [winit-smoke] frames=
+PASS: fences_ok=
+PASS: mcp navigate title="Winit Shell E2E"
+PASS: handoff.release released=true
+PASS: restored=true
+PASS: dock renderer frames=
+REGRESSION_EXIT=0
+```
+
+> 脚本自动起 Xvfb（默认 `:99`，可用 `WINIT_SMOKE_DISPLAY` 覆盖）、`xdotool search --name "human-shell winit smoke"` 找窗口、`windowfocus` 后依次注入 `ctrl+shift+h` / `ctrl+shift+v` / `alt+h` / `ctrl+shift+p` / `ctrl+shift+w`，等待进程退出后逐条断言日志；MCP 模式另断言 `mcp navigate title="Winit Shell E2E"`、`handoff.release released=true`、`restored=true`、`dock renderer frames=`（本次实跑 `dock renderer frames=1 highlight_pixels=4920 total_pixels=43200`）。日志：`/tmp/winit-smoke-regression.log`。
+
 **Handoff Dock 浮窗 + `handoff.release` 控制面闭环（WSL2 X11 + Windows 原生，2026-12-28）**
 
 ```text

@@ -26,3 +26,8 @@ jobs:
 
       - name: cargo test --workspace
         run: cargo test --workspace --locked
+
+      - name: cargo check winit-smoke (Linux)
+        run: |
+          cd tools/winit-smoke
+          cargo check --locked

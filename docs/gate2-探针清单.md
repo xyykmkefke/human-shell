@@ -3,7 +3,7 @@
 > 对应：总书 **第五部分 Gate 2** 第 1 项、**2.2 多窗格合成/分级帧率**、**2.3 三段式坐标与嵌入壳层补全**
 > 前置：Gate 0 全通；Gate 2 第 2 项（`browse-graph`）已通过
 > 规则：只写证伪；每条判据 0/1 机器可判。
-> 状态：◑ **进行中**（平台无关核心逻辑已落盘并通过单元测试；S9 直接 `RenderingContext` 接线 + 真实 GL Fence + 4 窗格 GPU 合成 pass 已在本机 WSL2 Xvfb 与 Windows 原生 WGL（真实 GPU 驱动）实跑通过；S8 的 Linux `fcitx5` 部分已在 WSL2 Xvfb 实跑通过；macOS 原生拼音待对应平台）　☐ 通过　☐ 不通过
+> 状态：◑ **进行中**（平台无关核心逻辑已落盘并通过单元测试；S9 直接 `RenderingContext` 接线 + 真实 GL Fence + 4 窗格 GPU 合成 pass 已在本机 WSL2 Xvfb 与 Windows 原生 WGL（真实 GPU 驱动）实跑通过；S8 的 Linux `fcitx5` 与 `ibus` 两部分均已在 WSL2 Xvfb 实跑通过；macOS 原生拼音待对应平台）　☐ 通过　☐ 不通过
 
 ---
 
@@ -18,10 +18,10 @@
 | S5 | `<select>` 下拉浮层 | 上下移动跳过 disabled 并回绕；确认返回选中下标；取消保持原选中项 | ☑ 通过（`shell-widgets`：`select_popup_navigation`） |
 | S6 | 逐 `WebView` 帧调度器（分级刷新率） | 聚焦窗格 60fps、可见非聚焦 20fps、隐藏窗格不渲染；切换焦点后节拍随之变化 | ☑ 通过（`shell-app`：`frame_scheduler_tiered_refresh`） |
 | S7 | OS Keychain 来源绑定填充 | 仅当聚焦帧精确 `ImmutableOrigin`（scheme + host + 非默认端口）与凭据绑定来源一致时返回凭据；换端口/换 scheme/子域拒绝 | ☑ 通过（`shell-app`：`keychain_origin_binding`） |
-| S8 | 平台/输入法测试矩阵（macOS 原生拼音、Linux `fcitx5`/`ibus` 三段式坐标零偏移） | 在 macOS 与 Linux 桌面 + 真实输入法下实跑零偏移 | ☑ 通过（Linux `fcitx5` 部分）（WSL2 Xvfb + `fcitx5 5.1.7` + `pinyin` + winit XIM：`tools/winit-smoke` `WINIT_SMOKE_IME=1` 实跑 `ime preedit="" cursor=None` → `ime commit="你好"`，`ime summary preedit_count=1 commit_count=1 last_commit="你好"`，候选窗 `Fcitx5 Input Window 367x58+100+110` 与 `set_ime_cursor_area((100,100),(2,20))` 一致（x=100、y=100+20/2=110），`APP_EXIT=0`）；macOS 原生拼音待对应平台 |
+| S8 | 平台/输入法测试矩阵（macOS 原生拼音、Linux `fcitx5`/`ibus` 三段式坐标零偏移） | 在 macOS 与 Linux 桌面 + 真实输入法下实跑零偏移 | ☑ 通过（Linux `fcitx5` + `ibus` 部分）（WSL2 Xvfb + `fcitx5 5.1.7` + `pinyin` + winit XIM：`tools/winit-smoke` `WINIT_SMOKE_IME=1` 实跑 `ime preedit="" cursor=None` → `ime commit="你好"`，`ime summary preedit_count=1 commit_count=1 last_commit="你好"`，候选窗 `Fcitx5 Input Window 367x58+100+110` 与 `set_ime_cursor_area((100,100),(2,20))` 一致（x=100、y=100+20/2=110），`APP_EXIT=0`；WSL2 Xvfb + `ibus 1.5.29` + `ibus-libpinyin 1.15.7` + winit XIM：preedit 序列 `年→你→你和→你哈→你好` → `ime commit="你好"`，`ime summary preedit_count=7 commit_count=1 last_commit="你好"`，候选窗 `ibus-ui-gtk3 359x64+100+100` 位于光标区域原点（x=100、y=100），`APP_EXIT=0`）；macOS 原生拼音待对应平台 |
 | S9 | winit/servo 壳层接线（`shell-app` 事件循环、`shell-compositor` GPU Fence 合成、`shell-hud`） | 真实窗口 + 4 窗格合成 + 覆盖层渲染 | ☑ 通过（本机可验证部分）（`tools/shell-servo-smoke`：winit 0.30 事件循环 + `shell-compositor` 合成面/GPU Fence + 真实 Servo `RenderingContext` 直接接线（`HeadlessTileContext`：surfman Generic + `RenderingContext`），WSL2 Xvfb 实跑 `frames=9700 fences_ok=9700 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=477474`、`title="Shell Servo S9" load_status="Complete"`、`app_exit=0`；Windows 原生（surfman WGL）实跑 `frames=7300 fences_ok=7301 panes=2 active_surfaces=1`、回读 `pixels=480000 non_blank=480000 red=478239`、`title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`；WSL2 追加真实 GL Fence（`gl.fence_sync`/`gl.client_wait_sync`）与 4 窗格 GPU 合成 pass（`gl.blit_framebuffer` 把 WebView 面合成到纹理 FBO 左上象限 + 右上/左下/右下 3 个覆盖层象限，回读 `composite_pixels=480000 composite_red=119377 composite_green=120000 composite_blue=120000 composite_yellow=120000`、`gl_fences_ok=3540`、`panes=5 active_surfaces=4`（含预算回退）、`APP_EXIT=0`）；Windows 原生（surfman WGL，真实 GPU 驱动）重编后实跑 4 窗格 GPU 合成 pass 两次一致：`frames=1160/1220 fences_ok=1161/1221 gl_fences_ok=1161/1221 panes=5 active_surfaces=4 composite_pixels=480000 composite_red=119561 composite_green=120000 composite_blue=120000 composite_yellow=120000 title="Shell Servo S9" load_status="Complete"`、`APP_EXIT=0`） |
 
-**结论**：◑ 进行中（S1–S7、S9 本机可验证部分通过（含 Windows 原生 WGL 4 窗格 GPU 合成 pass）；S8 Linux `fcitx5` 部分通过，macOS 原生拼音待对应平台）　☐ 通过　☐ 不通过
+**结论**：◑ 进行中（S1–S7、S9 本机可验证部分通过（含 Windows 原生 WGL 4 窗格 GPU 合成 pass）；S8 Linux `fcitx5` + `ibus` 部分通过，macOS 原生拼音待对应平台）　☐ 通过　☐ 不通过
 
 ---
 
@@ -81,7 +81,39 @@ APP_EXIT=0
 候选窗：0x200002 "Fcitx5 Input Window": ("fcitx" "fcitx")  367x58+100+110  +100+110
 ```
 
-**说明**：本机为 Windows，S8 的 macOS 原生拼音无法在本机验证（无 macOS 环境）；Linux `fcitx5` 部分已在 WSL2 Xvfb 下用真实 `fcitx5 5.1.7` + `pinyin` 引擎 + winit XIM 实跑通过（preedit/commit 事件与候选窗坐标零偏移）。S9 的 `tools/shell-servo-smoke` 为独立 workspace（不影响主 workspace 的 24 个测试），在壳层进程内直接创建 `servo::Servo` / `WebView`（`multiprocess=false`、`hard_fail=false`），用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()` 并 `present` 到 `shell-compositor` 合成面、`wait_fence` 完成 GPU Fence；每 20 帧 `read_to_image` 回读像素统计（前 3 次回读在页面加载前为 `red=0`，最终汇总取最后一次回读 `red=477474`），5 秒后打印汇总并正常退出（`APP_EXIT=0`，无 panic/segfault）。**Windows 原生（surfman WGL，2026-12-28）**
+**Linux `ibus` + `libpinyin`（WSL2 Ubuntu 24.04，Xvfb :98，2026-12-28）**
+
+```text
+apt-get install -y ibus ibus-libpinyin   # ibus 1.5.29-2, ibus-libpinyin 1.15.7-1build2
+Xvfb :98 -screen 0 1024x768x24 &
+export DISPLAY=:98; unset WAYLAND_DISPLAY
+export XMODIFIERS=@im=ibus GTK_IM_MODULE=ibus QT_IM_MODULE=ibus IBUS_USE_PORTAL=0
+ibus-daemon -drx; ibus engine libpinyin
+WINIT_SMOKE_IME=1 ./target/debug/winit-smoke &
+xdotool windowfocus --sync <wid>; xdotool type --delay 200 "nihao"; xdotool key space; xdotool key Return
+
+ENGINE=libpinyin
+[winit-smoke] window created id=WindowId(10485764)
+[winit-smoke] ime enabled cursor_area=(100,100)
+[winit-smoke] ime event=Disabled
+[winit-smoke] ime event=Enabled
+[winit-smoke] ime preedit="" cursor=None
+[winit-smoke] ime preedit="年" cursor=Some((3, 3))
+[winit-smoke] ime preedit="你" cursor=Some((3, 3))
+[winit-smoke] ime preedit="你和" cursor=Some((6, 6))
+[winit-smoke] ime preedit="你哈" cursor=Some((6, 6))
+[winit-smoke] ime preedit="你好" cursor=Some((6, 6))
+[winit-smoke] ime preedit="" cursor=None
+[winit-smoke] ime commit="你好"
+[winit-smoke] frames=1300483 fences_ok=1300483 panes=3 active_surfaces=2 actions=[]
+[winit-smoke] ime summary preedit_count=7 commit_count=1 last_preedit="" last_commit="你好"
+APP_EXIT=0
+候选窗：0x40000f "ibus-ui-gtk3": ("ibus-ui-gtk3" "Ibus-ui-gtk3")  359x64+100+100  +100+100
+```
+
+**说明**：ibus 1.5.29 + libpinyin 1.15.7 在 Xvfb 下通过 winit XIM 实跑：preedit 序列 `年 → 你 → 你和 → 你哈 → 你好` → `commit="你好"`，`ime summary preedit_count=7 commit_count=1 last_commit="你好"`，`APP_EXIT=0`；候选窗 `ibus-ui-gtk3 359x64+100+100` 位于 `set_ime_cursor_area((100,100),(2,20))` 请求的光标区域原点（x=100、y=100；fcitx5 候选窗为 y=110，即光标区域垂直中心，两者均无水平偏移）。
+
+**说明**：本机为 Windows，S8 的 macOS 原生拼音无法在本机验证（无 macOS 环境）；Linux `fcitx5` 与 `ibus` 两部分均已在 WSL2 Xvfb 下用真实输入法引擎 + winit XIM 实跑通过（preedit/commit 事件与候选窗坐标零偏移）。S9 的 `tools/shell-servo-smoke` 为独立 workspace（不影响主 workspace 的 24 个测试），在壳层进程内直接创建 `servo::Servo` / `WebView`（`multiprocess=false`、`hard_fail=false`），用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()` 并 `present` 到 `shell-compositor` 合成面、`wait_fence` 完成 GPU Fence；每 20 帧 `read_to_image` 回读像素统计（前 3 次回读在页面加载前为 `red=0`，最终汇总取最后一次回读 `red=477474`），5 秒后打印汇总并正常退出（`APP_EXIT=0`，无 panic/segfault）。**Windows 原生（surfman WGL，2026-12-28）**
 
 ```text
 [shell-servo-smoke] window created id=WindowId(8851418)

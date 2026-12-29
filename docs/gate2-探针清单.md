@@ -111,7 +111,7 @@ APP_EXIT=0
 候选窗：0x40000f "ibus-ui-gtk3": ("ibus-ui-gtk3" "Ibus-ui-gtk3")  359x64+100+100  +100+100
 ```
 
-**说明**：ibus 1.5.29 + libpinyin 1.15.7 在 Xvfb 下通过 winit XIM 实跑：preedit 序列 `年 → 你 → 你和 → 你哈 → 你好` → `commit="你好"`，`ime summary preedit_count=7 commit_count=1 last_commit="你好"`，`APP_EXIT=0`；候选窗 `ibus-ui-gtk3 359x64+100+100` 位于 `set_ime_cursor_area((100,100),(2,20))` 请求的光标区域原点（x=100、y=100；fcitx5 候选窗为 y=110，即光标区域垂直中心，两者均无水平偏移）。
+**说明**：ibus 1.5.29 + libpinyin 1.15.7 在 Xvfb 下通过 winit XIM 实跑：preedit 序列 `年 → 你 → 你和 → 你哈 → 你好` → `commit="你好"`，`ime summary preedit_count=7 commit_count=1 last_commit="你好"`，`APP_EXIT=0`；候选窗 `ibus-ui-gtk3 359x64+100+100` 位于 `set_ime_cursor_area((100,100),(2,20))` 请求的光标区域原点（x=100、y=100；fcitx5 候选窗为 y=110，即光标区域垂直中心，两者均无水平偏移）。Windows 本机注册表 `HKCU\Control Panel\International\User Profile\Languages` 含 `zh-Hans-CN`、`en-GB`（微软拼音输入法已安装），但无头自动化会话下无法可靠驱动 Windows IME 候选窗与提交，未做自动化实跑（如实标注）。
 
 **说明**：本机为 Windows，S8 的 macOS 原生拼音无法在本机验证（无 macOS 环境）；Linux `fcitx5` 与 `ibus` 两部分均已在 WSL2 Xvfb 下用真实输入法引擎 + winit XIM 实跑通过（preedit/commit 事件与候选窗坐标零偏移）。S9 的 `tools/shell-servo-smoke` 为独立 workspace（不影响主 workspace 的 24 个测试），在壳层进程内直接创建 `servo::Servo` / `WebView`（`multiprocess=false`、`hard_fail=false`），用 `HeadlessTileContext`（surfman Generic + `RenderingContext`）承接 `webview.paint()` 并 `present` 到 `shell-compositor` 合成面、`wait_fence` 完成 GPU Fence；每 20 帧 `read_to_image` 回读像素统计（前 3 次回读在页面加载前为 `red=0`，最终汇总取最后一次回读 `red=477474`），5 秒后打印汇总并正常退出（`APP_EXIT=0`，无 panic/segfault）。**Windows 原生（surfman WGL，2026-12-28）**
 

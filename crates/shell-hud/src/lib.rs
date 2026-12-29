@@ -846,4 +846,103 @@ mod tests {
         assert_eq!(hud.snapshot().evicted_sessions, 2);
         assert!((hud.memory_ratio() - 0.75).abs() < 1e-9);
     }
+
+    #[test]
+    fn hud_state_snapshot() {
+        let mut dock = HandoffDock::new();
+        dock.on_handoff_suspended(
+            "s1",
+            PaneId(2),
+            "egress: POST to non-whitelisted domain",
+            "https://bank.example/transfer",
+        );
+        dock.on_handoff_suspended("s2", PaneId(3), "cloudflare challenge", "https://challenge.example/");
+        dock.escape_to_external("s2");
+
+        let mut pal = CommandPalette::new();
+        pal.add("s1", "Servo 渲染管线", "https://docs.rs/servo", PaletteState::Active);
+        pal.add("s2", "Cloudflare Challenge", "https://challenge.example/", PaletteState::ColdEvicted);
+        pal.add("s3", "Example Domain", "https://example.com", PaletteState::Active);
+        pal.set_query("servo");
+        pal.next();
+
+        let mut sw = StyleSwitcher::new();
+        sw.switch();
+        sw.set_for_pane(PaneId(2), StyleRuleSet::CodeDocsTwoColumn);
+
+        let mut hud = TelemetryHud::new();
+        hud.update(TelemetrySnapshot {
+            fps: 60.0,
+            memory_in_use: 512,
+            memory_budget: 1024,
+            active_sessions: 2,
+            evicted_sessions: 1,
+            handoff_suspended: 1,
+        });
+
+        let snapshot = serde_json::json!({
+            "dock": dock.entries().iter().map(|e| serde_json::json!({
+                "session_id": e.session_id,
+                "pane": e.pane.0,
+                "reason": e.reason,
+                "url": e.url,
+                "highlighted": e.highlighted,
+            })).collect::<Vec<_>>(),
+            "blocked_external": dock.blocked_external().iter().map(|(s, u)| serde_json::json!({
+                "session_id": s,
+                "url": u,
+            })).collect::<Vec<_>>(),
+            "palette": {
+                "query": pal.query(),
+                "results": pal.results().iter().map(|e| serde_json::json!({
+                    "session_id": e.session_id,
+                    "title": e.title,
+                    "state": format!("{:?}", e.state),
+                })).collect::<Vec<_>>(),
+                "selected": pal.selected().map(|e| e.session_id.clone()),
+            },
+            "style": {
+                "current": sw.current().label(),
+                "pane1": sw.for_pane(PaneId(1)).label(),
+                "pane2": sw.for_pane(PaneId(2)).label(),
+            },
+            "telemetry": {
+                "fps": hud.snapshot().fps,
+                "memory_ratio": hud.memory_ratio(),
+                "active_sessions": hud.snapshot().active_sessions,
+                "evicted_sessions": hud.snapshot().evicted_sessions,
+                "handoff_suspended": hud.snapshot().handoff_suspended,
+            },
+        });
+        assert_eq!(
+            snapshot,
+            serde_json::json!({
+                "dock": [{
+                    "session_id": "s1",
+                    "pane": 2,
+                    "reason": "egress: POST to non-whitelisted domain",
+                    "url": "https://bank.example/transfer",
+                    "highlighted": true,
+                }],
+                "blocked_external": [{"session_id": "s2", "url": "https://challenge.example/"}],
+                "palette": {
+                    "query": "servo",
+                    "results": [{"session_id": "s1", "title": "Servo 渲染管线", "state": "Active"}],
+                    "selected": "s1",
+                },
+                "style": {
+                    "current": "pure-reading",
+                    "pane1": "pure-reading",
+                    "pane2": "code-docs-two-column",
+                },
+                "telemetry": {
+                    "fps": 60.0,
+                    "memory_ratio": 0.5,
+                    "active_sessions": 2,
+                    "evicted_sessions": 1,
+                    "handoff_suspended": 1,
+                },
+            })
+        );
+    }
 }

@@ -7,3 +7,6 @@ description = "human-shell · OSR 覆盖层组件逻辑：自研页内查找栏 
 
 [dependencies]
 shell-tiling = { path = "../shell-tiling" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -524,4 +524,106 @@ mod tests {
         fp3.cancel();
         assert!(!fp3.open);
     }
+
+    #[test]
+    fn widgets_state_snapshot() {
+        let mut find = FindState::default();
+        find.set_query("Servo servo SERVO", "servo");
+        find.next();
+
+        let mut select = SelectPopup::open(
+            Rect::new(10.0, 20.0, 100.0, 80.0),
+            vec![
+                SelectOption { label: "A".into(), value: "a".into(), disabled: false },
+                SelectOption { label: "B".into(), value: "b".into(), disabled: true },
+                SelectOption { label: "C".into(), value: "c".into(), disabled: false },
+            ],
+            0,
+        );
+        select.move_highlight(1);
+        let select_confirmed = select.confirm();
+
+        let mut menu = ContextMenu::open(
+            Rect::new(5.0, 5.0, 120.0, 80.0),
+            vec![
+                MenuItem { label: "复制".into(), enabled: true },
+                MenuItem { label: "粘贴".into(), enabled: false },
+                MenuItem { label: "检查".into(), enabled: true },
+            ],
+        );
+        menu.move_highlight(1);
+        let menu_confirmed = menu.confirm();
+
+        let mut dialog = SimpleDialog::prompt("名称", "ab");
+        dialog.type_char('c');
+        let dialog_result = dialog.accept();
+
+        let mut color = ColorPicker::open(Rect::new(0.0, 0.0, 10.0, 10.0), "#AABBCC");
+        color.set_value("#123456");
+        let color_value = color.cancel();
+
+        let mut tip = Tooltip::show("提示", Rect::new(1.0, 1.0, 10.0, 10.0));
+        tip.hide();
+
+        let mut file = FilePicker::open(true, false);
+        file.select("a.txt");
+        file.select("b.txt");
+        let file_confirmed = file.confirm();
+
+        let snapshot = serde_json::json!({
+            "find": {
+                "query": find.query,
+                "count": find.count(),
+                "current": find.current_match().map(|(s, e)| serde_json::json!([s, e])),
+                "indicator": find.indicator(),
+            },
+            "select": {
+                "open": select.open,
+                "selected": select.selected,
+                "highlighted": select.highlighted,
+                "confirmed": select_confirmed,
+                "anchor": {"x": select.anchor.x, "y": select.anchor.y, "w": select.anchor.w, "h": select.anchor.h},
+            },
+            "menu": {
+                "open": menu.open,
+                "highlighted": menu.highlighted,
+                "confirmed": menu_confirmed,
+            },
+            "dialog": {
+                "open": dialog.open,
+                "input": dialog.input,
+                "result": dialog_result.map(|r| format!("{r:?}")),
+            },
+            "color": {
+                "open": color.open,
+                "value": color_value,
+            },
+            "tooltip": {
+                "visible": tip.visible,
+                "text": tip.text,
+            },
+            "file": {
+                "open": file.open,
+                "selected": file_confirmed,
+            },
+        });
+        assert_eq!(
+            snapshot,
+            serde_json::json!({
+                "find": {"query": "servo", "count": 3, "current": [6, 11], "indicator": "2/3"},
+                "select": {
+                    "open": false,
+                    "selected": 2,
+                    "highlighted": 2,
+                    "confirmed": 2,
+                    "anchor": {"x": 10.0, "y": 20.0, "w": 100.0, "h": 80.0},
+                },
+                "menu": {"open": false, "highlighted": 2, "confirmed": 2},
+                "dialog": {"open": false, "input": "abc", "result": "Text(\"abc\")"},
+                "color": {"open": false, "value": "#aabbcc"},
+                "tooltip": {"visible": false, "text": "提示"},
+                "file": {"open": false, "selected": ["a.txt", "b.txt"]},
+            })
+        );
+    }
 }

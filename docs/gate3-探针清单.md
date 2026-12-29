@@ -42,17 +42,20 @@ shell-app        6 passed  (frame_scheduler_tiered_refresh, keychain_origin_bind
                             shell_session_compositor_surfaces_and_fences, shell_session_workspace_save_and_restore)
 shell-compositor 3 passed  (surface_bytes_match_4k_math, budget_fallback_to_headless_and_cold_evict,
                             gpu_fence_ordering_and_headless_no_submit)
-shell-hud        5 passed  (handoff_dock_takeover_and_external_escape, split_and_delegate_spawns_isolated_agent_session,
+shell-hud        6 passed  (handoff_dock_takeover_and_external_escape, split_and_delegate_spawns_isolated_agent_session,
                             lease_aware_cold_eviction_and_backpressure, command_palette_fuzzy_search_active_and_evicted,
-                            style_switcher_and_telemetry_hud)
+                            style_switcher_and_telemetry_hud, hud_state_snapshot)
 shell-ime        3 passed
 shell-tiling     4 passed  (candidate_rect_zero_offset, three_stage_transform_zero_offset, split_layout_and_close,
                             workspace_persistence_roundtrip)
-shell-widgets    3 passed  (find_in_page_next_prev_wrap, select_popup_navigation, embedder_controls_state_machines)
-合计 24 passed / 0 failed
+shell-widgets    4 passed  (find_in_page_next_prev_wrap, select_popup_navigation, embedder_controls_state_machines,
+                            widgets_state_snapshot)
+合计 26 passed / 0 failed
 ```
 
-**Linux 跨平台复测（WSL2 Ubuntu 24.04，2026-12-28）**：`cargo test --workspace` → 24 passed / 0 failed（与 Windows 一致）。
+**Linux 跨平台复测（WSL2 Ubuntu 24.04，2026-12-28）**：`cargo test --workspace` → 24 passed / 0 failed（与 Windows 一致）；2026-12-29 新增 2 个状态快照测试（`shell-hud::hud_state_snapshot`：HandoffDock 条目/Blocked-External + CommandPalette 模糊检索结果与选中项 + StyleSwitcher 全局/逐窗格 + TelemetryHud 内存占比的确定性 JSON 快照；`shell-widgets::widgets_state_snapshot`：FindState 指示器 `2/3` + SelectPopup/ContextMenu 跳过 disabled 与确认 + SimpleDialog prompt 输入 + ColorPicker 取消恢复 + Tooltip + FilePicker 多选 的确定性 JSON 快照）后 WSL2 复跑 **26 passed / 0 failed**。
+
+**macOS CI（`macos-tests`，run 52452756487，`macos-latest`，2026-12-29）**：`cargo test --workspace --locked` → **success**（22s）；Linux CI `linux-tests` 亦通过。
 
 **落盘代码**：`crates/shell-hud/src/lib.rs`（`HandoffDock` / `SplitDelegate` / `MemoryArbiter` / `EvictedSessionRecord` / `CommandPalette` / `StyleSwitcher` / `TelemetryHud`）、`crates/shell-app/src/lib.rs`（`ShellSession` 无头壳层接线 + 合成面 attach/detach/present/wait_fence）、`crates/shell-compositor/src/lib.rs`（`SurfaceBudget` / `Compositor` / GPU Fence）、`crates/shell-tiling/src/lib.rs`（`Tiling::save_json` / `load_json` 工作区持久化）。
 

@@ -8,7 +8,11 @@ human-shell · 去标签化零拷贝原生桌面工作台与宿主外壳（项�
 
 - `shell-tiling` 新增 4 个测试：四窗格网格分区无重叠且面积守恒（`four_pane_grid_partitions_window`）、2×2 网格四向焦点与边界（`focus_direction_grid_and_edges`）、关闭到单窗格与 `None`（`close_until_single_and_none`）、比例夹取与持久化（`ratio_clamped_and_resize_persists`）。
 - `shell-ime` 新增 2 个测试：多窗格/缩放候选框零偏移与反向回环（`candidate_rect_multiple_panes_and_zoom`）、dead key 边界（`dead_key_edge_cases`）。
-- `cargo test --workspace`：34 passed（Linux / Windows）。
+- `shell-hud` 新增 `palette_empty_query_state_and_style_overrides`（空查询保持插入顺序、大小写不敏感子序列、无命中 `next/prev` 不 panic、`set_state` 更新与未知会话 no-op、`StyleSwitcher` 全局循环与每窗格覆盖回退）。
+- `shell-tiling` 新增 `rect_helpers_and_zero_size_layout`（`Rect::contains` 边界与 `center`、单窗格 `close_focused()==None`、零尺寸窗口布局、关闭后恢复整窗几何）。
+- `shell-ime` 新增 `dismissed_keeps_dead_key_and_empty_or_multi_commit`（`Dismissed` 保留 dead key 待组合、空提交输出 dead 字符、多字符提交不组合）。
+- `shell-widgets` 新增 `find_all_non_overlapping_and_empty_edges`（不重叠匹配、空查询/空文本/长查询、中文）与 `select_popup_empty_all_disabled_and_color_edges`（空选项与全禁用选项 `move_highlight`/`confirm`、全禁用 `ContextMenu`、`ColorPicker` 非法初值回退与十六进制规范化）。
+- `cargo test --workspace`：**39 passed（Linux / Windows）**；`cargo fmt --all -- --check` 0 差异、`cargo clippy --workspace --all-targets -- -D warnings` 0 警告（WSL2 与 Windows 原生各复跑）。
 - `shell-hud` 新增 2 个确定性测试：`command_palette_filtering_order_and_wrap`（空查询全量、大小写不敏感子序列匹配、URL 命中、无命中不越界、选中循环、状态更新）、`handoff_dock_multi_entry_state_snapshot`（多条目顺序快照、释放中间条目、外部逃生舱与 `blocked_external`、动作队列顺序与 drain）。
 
 ## v1.0.0 — 2026-12-29

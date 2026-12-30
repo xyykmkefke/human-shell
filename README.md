@@ -19,7 +19,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 项目名 | human-shell · 去标签化零拷贝原生桌面工作台与宿主外壳 |
-| 版本 | v1.0.0（2026-12-29） |
+| 版本 | v1.1.0（2026-12-30） |
 | 仓库位置 | `co-driving-browser/human-shell/`（独立仓库 `xyykmkefke/human-shell`） |
 | 状态 | Gate 2 第 1 项 ◑ 本机可验证部分通过（S1–S7、S9、S8 Linux fcitx5/ibus）；Gate 3 D1–D14 ☑ 通过（本机可验证部分） |
 | 交付形态 | 集群主可执行程序（静态链接 `servo-core` 主进程库，启动时经继承的匿名 `socketpair` 接收唯一 `Human` 能力令牌） |

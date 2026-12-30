@@ -294,4 +294,35 @@ mod tests {
         assert!(!ime.is_composing());
         assert!(ime.state().dead_key.is_none());
     }
+
+    #[test]
+    fn dismissed_keeps_dead_key_and_empty_or_multi_commit() {
+        let mut ime = ImeBridge::new();
+        ime.on_dead_key('~');
+        assert_eq!(ime.handle(ImeEvent::Dismissed), Some(ImeEvent::Dismissed));
+        assert!(!ime.is_composing());
+        assert_eq!(ime.state().dead_key, Some('~'));
+        // Dismissed 后 dead key 仍然待组合
+        assert_eq!(
+            ime.handle(ImeEvent::Commit("n".into())),
+            Some(ImeEvent::Commit("ñ".into()))
+        );
+        // 空提交：dead key 原样输出
+        ime.on_dead_key('\u{00B4}');
+        assert_eq!(
+            ime.handle(ImeEvent::Commit(String::new())),
+            Some(ImeEvent::Commit("\u{00B4}".into()))
+        );
+        // 多字符提交不组合，dead key 丢弃
+        ime.on_dead_key('^');
+        assert_eq!(
+            ime.handle(ImeEvent::Commit("ab".into())),
+            Some(ImeEvent::Commit("ab".into()))
+        );
+        assert!(ime.state().dead_key.is_none());
+        assert_eq!(
+            ime.handle(ImeEvent::Commit("e".into())),
+            Some(ImeEvent::Commit("e".into()))
+        );
+    }
 }

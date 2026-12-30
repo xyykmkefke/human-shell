@@ -689,4 +689,76 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn find_all_non_overlapping_and_empty_edges() {
+        assert!(find_all("abc", "").is_empty());
+        assert!(find_all("", "a").is_empty());
+        assert_eq!(find_all("aaaa", "aa"), vec![(0, 2), (2, 4)]);
+        assert_eq!(find_all("AbcABC", "aB"), vec![(0, 2), (3, 5)]);
+        assert_eq!(find_all("你好你好", "你好"), vec![(0, 2), (2, 4)]);
+        assert!(find_all("abc", "abcd").is_empty());
+        let mut f = FindState::default();
+        f.set_query("abc", "");
+        assert_eq!(f.count(), 0);
+        assert_eq!(f.indicator(), "0/0");
+        assert_eq!(f.prev(), None);
+    }
+
+    #[test]
+    fn select_popup_empty_all_disabled_and_color_edges() {
+        let mut empty = SelectPopup::open(Rect::new(0.0, 0.0, 10.0, 10.0), Vec::new(), 3);
+        assert_eq!(empty.highlighted, 0);
+        assert_eq!(empty.selected, 0);
+        empty.move_highlight(1);
+        assert_eq!(empty.highlighted, 0);
+        assert_eq!(empty.confirm(), None);
+        assert!(empty.open);
+
+        let disabled = |label: &str| SelectOption {
+            label: label.into(),
+            value: label.into(),
+            disabled: true,
+        };
+        let mut all_off = SelectPopup::open(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            vec![disabled("A"), disabled("B")],
+            5,
+        );
+        assert_eq!(all_off.highlighted, 1);
+        all_off.move_highlight(1);
+        assert_eq!(all_off.highlighted, 1);
+        assert_eq!(all_off.confirm(), None);
+        assert!(all_off.open);
+        all_off.cancel();
+        assert!(!all_off.open);
+
+        // ContextMenu：全 disabled 时 confirm 返回 None
+        let mut menu = ContextMenu::open(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            vec![
+                MenuItem {
+                    label: "A".into(),
+                    enabled: false,
+                },
+                MenuItem {
+                    label: "B".into(),
+                    enabled: false,
+                },
+            ],
+        );
+        assert_eq!(menu.highlighted, 0);
+        menu.move_highlight(1);
+        assert_eq!(menu.highlighted, 0);
+        assert_eq!(menu.confirm(), None);
+        assert!(menu.open);
+
+        // ColorPicker：非法初值回退黑色；十六进制值去空白与大小写
+        let mut cp = ColorPicker::open(Rect::new(0.0, 0.0, 10.0, 10.0), "not-a-color");
+        assert_eq!(cp.value, "#000000");
+        assert!(cp.set_value("  #AbCdEf  "));
+        assert_eq!(cp.value, "#abcdef");
+        assert!(!cp.set_value("#12345g"));
+        assert_eq!(cp.confirm(), Some("#abcdef".to_string()));
+    }
 }

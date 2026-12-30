@@ -1223,4 +1223,71 @@ mod tests {
         );
         assert!(dock.drain_actions().is_empty());
     }
+
+    #[test]
+    fn palette_empty_query_state_and_style_overrides() {
+        let mut pal = CommandPalette::new();
+        pal.add(
+            "s1",
+            "GitHub 仓库",
+            "https://github.com/x",
+            PaletteState::Active,
+        );
+        pal.add(
+            "s2",
+            "Servo 渲染",
+            "https://servo.org/",
+            PaletteState::ColdEvicted,
+        );
+        // 空查询返回全部条目，保持插入顺序
+        assert_eq!(
+            pal.results()
+                .iter()
+                .map(|e| e.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1", "s2"]
+        );
+        assert_eq!(pal.selected().map(|e| e.session_id.as_str()), Some("s1"));
+
+        // 大小写不敏感子序列命中；连续命中优先于分散命中
+        pal.set_query("GITHUB");
+        assert_eq!(
+            pal.results()
+                .iter()
+                .map(|e| e.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1"]
+        );
+        // 无匹配：next/prev 不 panic，selected 为 None
+        pal.set_query("zzz-no-match");
+        assert!(pal.results().is_empty());
+        pal.next();
+        pal.prev();
+        assert!(pal.selected().is_none());
+
+        // 状态更新反映到结果条目
+        pal.set_query("");
+        pal.set_state("s2", PaletteState::Active);
+        assert_eq!(
+            pal.results()
+                .iter()
+                .find(|e| e.session_id == "s2")
+                .map(|e| e.state),
+            Some(PaletteState::Active)
+        );
+        // 未知会话的状态更新是 no-op
+        pal.set_state("missing", PaletteState::ColdEvicted);
+        assert_eq!(pal.results().len(), 2);
+
+        // 样式切换器：全局循环 + 每窗格覆盖回退
+        let mut sw = StyleSwitcher::new();
+        assert_eq!(sw.current(), StyleRuleSet::Default);
+        assert_eq!(sw.switch(), StyleRuleSet::PureReading);
+        assert_eq!(sw.for_pane(PaneId(1)), StyleRuleSet::PureReading);
+        sw.set_for_pane(PaneId(1), StyleRuleSet::CodeDocsTwoColumn);
+        assert_eq!(sw.for_pane(PaneId(1)), StyleRuleSet::CodeDocsTwoColumn);
+        assert_eq!(sw.for_pane(PaneId(2)), StyleRuleSet::PureReading);
+        assert_eq!(sw.switch(), StyleRuleSet::CodeDocsTwoColumn);
+        assert_eq!(sw.switch(), StyleRuleSet::Default);
+    }
 }

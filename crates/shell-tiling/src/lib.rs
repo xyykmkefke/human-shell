@@ -577,4 +577,33 @@ mod tests {
         let loaded = Tiling::load_json(&t.save_json()).expect("load tiling");
         assert_eq!(loaded.layout(win), panes);
     }
+
+    #[test]
+    fn rect_helpers_and_zero_size_layout() {
+        let r = Rect::new(10.0, 20.0, 100.0, 50.0);
+        assert!(r.contains(10.0, 20.0));
+        assert!(r.contains(109.999, 69.999));
+        assert!(!r.contains(110.0, 20.0));
+        assert!(!r.contains(10.0, 70.0));
+        assert!(!r.contains(9.999, 20.0));
+        assert_eq!(r.center(), (60.0, 45.0));
+
+        let mut t = Tiling::new(PaneId(1));
+        let win = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        // 单窗格：无相邻窗格，close 返回 None 且保持布局
+        assert!(!t.focus_direction(Direction::Right, win));
+        assert_eq!(t.close_focused(), None);
+        assert_eq!(t.layout(win), vec![(PaneId(1), win)]);
+
+        // 零尺寸窗口：仍输出全部窗格，无负数或 panic
+        t.split_focused(Axis::Horizontal, 0.5);
+        let zero = Rect::new(0.0, 0.0, 0.0, 0.0);
+        let panes = t.layout(zero);
+        assert_eq!(panes.len(), 2);
+        assert!(panes.iter().all(|(_, r)| r.w == 0.0 && r.h == 0.0));
+
+        // 关闭新窗格后折叠回单窗格，几何恢复整窗
+        assert_eq!(t.close_focused(), Some(PaneId(1)));
+        assert_eq!(t.layout(win), vec![(PaneId(1), win)]);
+    }
 }

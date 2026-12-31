@@ -4,6 +4,14 @@ human-shell · 去标签化零拷贝原生桌面工作台与宿主外壳（项�
 
 ## Unreleased
 
+### CI
+
+- 新增 `windows-tests.yml`（Windows `cargo test --workspace --locked`）与 `audit.yml`（`cargo audit`）；首次运行均 success。
+
+### Docs
+
+- 新增 `docs/DAILY_DRIVER.md`：日常入口 `tools/shell-launch` 设计稿（真实窗口 + 地址栏 + `ShellSession` + `browserd-mcp` 接线，M1–M5 里程碑）。
+
 ### Tests
 
 - `shell-tiling` 新增 4 个测试：四窗格网格分区无重叠且面积守恒（`four_pane_grid_partitions_window`）、2×2 网格四向焦点与边界（`focus_direction_grid_and_edges`）、关闭到单窗格与 `None`（`close_until_single_and_none`）、比例夹取与持久化（`ratio_clamped_and_resize_persists`）。

@@ -20,15 +20,21 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ab_glyph::{Font, FontArc, FontVec, PxScale, ScaleFont};
 use dpi::PhysicalSize;
 use euclid::Scale;
 use gleam::gl;
 use serde_json::{json, Value};
-use servo::{RenderingContext, ServoBuilder, WebView, WebViewBuilder, WebViewDelegate};
+use servo::{
+    Code, DevicePoint, ImeEvent, InputEvent, KeyState, KeyboardEvent, Location, Modifiers,
+    MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext,
+    ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent,
+    WheelMode,
+};
 use shell_app::{Action, Keymap, ShellSession};
 use shell_compositor::SurfaceSpec;
 use shell_hud::PaletteState;
-use shell_tiling::{PaneId, Rect};
+use shell_tiling::{PaneId, PaneTransform, Rect};
 use surfman::{
     Connection, ContextAttributeFlags, ContextAttributes, GLApi, GLVersion, SurfaceAccess,
     SurfaceType,
@@ -37,9 +43,12 @@ use url::Url;
 use webrender_api::units::{DeviceIntPoint, DeviceIntRect};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{
+    ElementState, Ime, KeyEvent, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Window, WindowId};
 
 const WIDTH: u32 = 800;
@@ -639,17 +648,412 @@ fn eval_js(
     out
 }
 
-fn draw_top_bar(context: &HeadlessTileContext, color: (f32, f32, f32, f32)) {
-    let _ = context.make_current();
-    let gl = context.gleam_gl_api();
-    let fb = context.current_framebuffer().unwrap_or(0);
-    let size = context.size();
-    gl.bind_framebuffer(gl::FRAMEBUFFER, fb);
-    gl.enable(gl::SCISSOR_TEST);
-    gl.scissor(0, size.height as i32 - 4, size.width as i32, 4);
-    gl.clear_color(color.0, color.1, color.2, color.3);
-    gl.clear(gl::COLOR_BUFFER_BIT);
-    gl.disable(gl::SCISSOR_TEST);
+// ---------------------------------------------------------------------------
+// 屏幕文字与窗口上屏（winit 窗口 widget surface + CPU 合成缓冲上传）
+// ---------------------------------------------------------------------------
+
+struct UiFonts {
+    fonts: Vec<FontArc>,
+}
+
+impl UiFonts {
+    fn load() -> Self {
+        let mut paths: Vec<String> = Vec::new();
+        if let Ok(p) = std::env::var("SHELL_LAUNCH_FONT") {
+            if !p.is_empty() {
+                paths.push(p);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for p in [
+                "C:/Windows/Fonts/consola.ttf",
+                "C:/Windows/Fonts/segoeui.ttf",
+                "C:/Windows/Fonts/arial.ttf",
+                "C:/Windows/Fonts/msyh.ttc",
+                "C:/Windows/Fonts/simsun.ttc",
+            ] {
+                paths.push(p.to_string());
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            for p in [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            ] {
+                paths.push(p.to_string());
+            }
+        }
+        let mut fonts = Vec::new();
+        for path in paths {
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            let parsed = if path.to_ascii_lowercase().ends_with(".ttc") {
+                FontVec::try_from_vec_and_index(data, 0)
+                    .ok()
+                    .map(FontArc::new)
+            } else {
+                FontArc::try_from_vec(data).ok()
+            };
+            if let Some(f) = parsed {
+                fonts.push(f);
+            }
+        }
+        Self { fonts }
+    }
+
+    fn pick(&self, ch: char) -> Option<&FontArc> {
+        self.fonts.iter().find(|f| f.glyph_id(ch).0 != 0)
+    }
+
+    fn draw_text(
+        &self,
+        buf: &mut [u8],
+        buf_w: usize,
+        buf_h: usize,
+        x: f32,
+        y: f32,
+        text: &str,
+        size: f32,
+        color: (u8, u8, u8, u8),
+    ) -> f32 {
+        let mut caret = x;
+        let alpha_scale = color.3 as f32 / 255.0;
+        for ch in text.chars() {
+            let Some(font) = self.pick(ch) else {
+                caret += size * 0.5;
+                continue;
+            };
+            let scaled = font.as_scaled(PxScale::from(size));
+            let gid = font.glyph_id(ch);
+            let glyph = gid.with_scale_and_position(
+                PxScale::from(size),
+                ab_glyph::point(caret, y + scaled.ascent()),
+            );
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let gx0 = bounds.min.x as i32;
+                let gy0 = bounds.min.y as i32;
+                outlined.draw(|gx, gy, c| {
+                    let px = gx0 + gx as i32;
+                    let py = gy0 + gy as i32;
+                    if px < 0 || py < 0 || px >= buf_w as i32 || py >= buf_h as i32 {
+                        return;
+                    }
+                    let idx = (py as usize * buf_w + px as usize) * 4;
+                    let a = (c * alpha_scale).clamp(0.0, 1.0);
+                    let src = [color.0, color.1, color.2];
+                    for k in 0..3 {
+                        let dst = buf[idx + k] as f32;
+                        buf[idx + k] = (src[k] as f32 * a + dst * (1.0 - a)).round() as u8;
+                    }
+                    buf[idx + 3] = 255;
+                });
+            }
+            caret += scaled.h_advance(gid);
+        }
+        caret
+    }
+}
+
+fn fill_rect(
+    buf: &mut [u8],
+    buf_w: usize,
+    buf_h: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: (u8, u8, u8, u8),
+) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(buf_w as i32);
+    let y1 = (y + h).min(buf_h as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let a = color.3 as f32 / 255.0;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let idx = (py as usize * buf_w + px as usize) * 4;
+            for k in 0..3 {
+                let dst = buf[idx + k] as f32;
+                let src = [color.0, color.1, color.2][k] as f32;
+                buf[idx + k] = (src * a + dst * (1.0 - a)).round() as u8;
+            }
+            buf[idx + 3] = 255;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+type WinConnection = surfman::x11::connection::Connection;
+#[cfg(target_os = "linux")]
+type WinDevice = surfman::x11::device::Device;
+#[cfg(target_os = "linux")]
+type WinContext = surfman::x11::context::Context;
+#[cfg(not(target_os = "linux"))]
+type WinConnection = surfman::Connection;
+#[cfg(not(target_os = "linux"))]
+type WinDevice = surfman::Device;
+#[cfg(not(target_os = "linux"))]
+type WinContext = surfman::Context;
+
+struct WindowPresenter {
+    device: WinDevice,
+    context: WinContext,
+    gl: Rc<dyn gl::Gl>,
+    texture: gl::GLuint,
+    fbo: gl::GLuint,
+    canvas_w: i32,
+    canvas_h: i32,
+    win_w: i32,
+    win_h: i32,
+    flip: Vec<u8>,
+    present_frames: u32,
+}
+
+impl WindowPresenter {
+    fn new(window: &Window, canvas_w: u32, canvas_h: u32) -> Result<Self, String> {
+        let connection = s(WinConnection::new())?;
+        let adapter = s(connection.create_low_power_adapter())?;
+        let device = s(connection.create_device(&adapter))?;
+        let gl_api = connection.gl_api();
+        let version = match gl_api {
+            GLApi::GLES => GLVersion { major: 3, minor: 0 },
+            GLApi::GL => GLVersion { major: 3, minor: 2 },
+        };
+        let descriptor = s(device.create_context_descriptor(&ContextAttributes {
+            flags: ContextAttributeFlags::ALPHA,
+            version,
+        }))?;
+        let mut context = s(device.create_context(&descriptor, None))?;
+        let size = window.inner_size();
+        let (win_w, win_h) = (size.width.max(1) as i32, size.height.max(1) as i32);
+        let handle = window
+            .window_handle()
+            .map_err(|e| format!("window_handle: {e:?}"))?;
+        let native_widget = s(connection.create_native_widget_from_window_handle(
+            handle,
+            euclid::default::Size2D::new(win_w, win_h),
+        ))?;
+        let surface = s(device.create_surface(
+            &context,
+            SurfaceAccess::GPUOnly,
+            SurfaceType::Widget { native_widget },
+        ))?;
+        s(device
+            .bind_surface_to_context(&mut context, surface)
+            .map_err(|(e, _)| e))?;
+        s(device.make_context_current(&context))?;
+        let gl: Rc<dyn gl::Gl> = match gl_api {
+            GLApi::GL => unsafe {
+                gl::GlFns::load_with(|name| device.get_proc_address(&context, name))
+            },
+            GLApi::GLES => unsafe {
+                gl::GlesFns::load_with(|name| device.get_proc_address(&context, name))
+            },
+        };
+        let texture = gl.gen_textures(1)[0];
+        gl.bind_texture(gl::TEXTURE_2D, texture);
+        gl.tex_image_2d(
+            gl::TEXTURE_2D,
+            0,
+            gl::RGBA8 as i32,
+            canvas_w as i32,
+            canvas_h as i32,
+            0,
+            gl::RGBA,
+            gl::UNSIGNED_BYTE,
+            None,
+        );
+        gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
+        gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+        gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
+        let fbo = gl.gen_framebuffers(1)[0];
+        gl.bind_framebuffer(gl::FRAMEBUFFER, fbo);
+        gl.framebuffer_texture_2d(
+            gl::FRAMEBUFFER,
+            gl::COLOR_ATTACHMENT0,
+            gl::TEXTURE_2D,
+            texture,
+            0,
+        );
+        let status = gl.check_frame_buffer_status(gl::FRAMEBUFFER);
+        gl.bind_framebuffer(gl::FRAMEBUFFER, 0);
+        if status != gl::FRAMEBUFFER_COMPLETE {
+            return Err(format!("presenter fbo incomplete: {status:#x}"));
+        }
+        Ok(Self {
+            device,
+            context,
+            gl,
+            texture,
+            fbo,
+            canvas_w: canvas_w as i32,
+            canvas_h: canvas_h as i32,
+            win_w,
+            win_h,
+            flip: vec![0u8; (canvas_w * canvas_h * 4) as usize],
+            present_frames: 0,
+        })
+    }
+
+    fn size(&self) -> (i32, i32) {
+        (self.win_w, self.win_h)
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let (w, h) = (width as i32, height as i32);
+        if (w, h) == (self.win_w, self.win_h) {
+            return;
+        }
+        let result = self
+            .device
+            .resize_bound_surface(&mut self.context, euclid::default::Size2D::new(w, h));
+        match result {
+            Ok(()) => {
+                self.win_w = w;
+                self.win_h = h;
+                log(&format!("presenter resized physical={w}x{h}"));
+            }
+            Err(e) => eprintln!("[shell-launch] presenter resize({w}x{h}) failed: {e:?}"),
+        }
+    }
+
+    /// 把 RGBA（顶行在前）画布上传到纹理，经 FBO blit 铺满窗口 widget surface，再 swap 上屏。
+    /// 返回上屏帧的 (red, blue, bright, total) 像素统计（从窗口默认帧缓冲回读，证明实际画到窗口上的内容）。
+    fn present(&mut self, buf: &[u8]) -> (usize, usize, usize, usize) {
+        let cw = self.canvas_w as usize;
+        let ch = self.canvas_h as usize;
+        if buf.len() != cw * ch * 4 {
+            return (0, 0, 0, 0);
+        }
+        for y in 0..ch {
+            let src = y * cw * 4;
+            let dst = (ch - 1 - y) * cw * 4;
+            self.flip[dst..dst + cw * 4].copy_from_slice(&buf[src..src + cw * 4]);
+        }
+        let _ = self.device.make_context_current(&self.context);
+        let gl = &self.gl;
+        gl.bind_texture(gl::TEXTURE_2D, self.texture);
+        gl.tex_sub_image_2d(
+            gl::TEXTURE_2D,
+            0,
+            0,
+            0,
+            self.canvas_w,
+            self.canvas_h,
+            gl::RGBA,
+            gl::UNSIGNED_BYTE,
+            &self.flip,
+        );
+        gl.bind_framebuffer(gl::READ_FRAMEBUFFER, self.fbo);
+        gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, 0);
+        gl.blit_framebuffer(
+            0,
+            0,
+            self.canvas_w,
+            self.canvas_h,
+            0,
+            0,
+            self.win_w,
+            self.win_h,
+            gl::COLOR_BUFFER_BIT,
+            gl::LINEAR,
+        );
+        gl.bind_framebuffer(gl::FRAMEBUFFER, 0);
+        gl.flush();
+        let raw = gl.read_pixels(0, 0, self.win_w, self.win_h, gl::RGBA, gl::UNSIGNED_BYTE);
+        let mut red = 0usize;
+        let mut blue = 0usize;
+        let mut bright = 0usize;
+        for px in raw.chunks_exact(4) {
+            let (r, g, b) = (px[0], px[1], px[2]);
+            if r > 180 && g < 80 && b < 80 {
+                red += 1;
+            } else if b > 180 && r < 80 && g < 80 {
+                blue += 1;
+            }
+            if r > 170 && g > 170 && b > 170 {
+                bright += 1;
+            }
+        }
+        let _ = self.device.present_bound_surface(&mut self.context);
+        self.present_frames += 1;
+        (red, blue, bright, raw.len() / 4)
+    }
+}
+
+impl Drop for WindowPresenter {
+    fn drop(&mut self) {
+        let _ = self.device.make_context_current(&self.context);
+        if let Ok(Some(mut surface)) = self.device.unbind_surface_from_context(&mut self.context) {
+            let _ = self.device.destroy_surface(&mut self.context, &mut surface);
+        }
+        let _ = self.device.destroy_context(&mut self.context);
+    }
+}
+
+fn draw_dock_canvas(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    fonts: &UiFonts,
+    session: &str,
+    reason: &str,
+    auto_ms: u64,
+) {
+    for px in buf.chunks_exact_mut(4) {
+        px.copy_from_slice(&[20, 22, 28, 255]);
+    }
+    fill_rect(buf, w, h, 0, 0, 10, h as i32, (255, 184, 41, 255));
+    fill_rect(buf, w, h, 10, 0, w as i32 - 10, 4, (255, 184, 41, 255));
+    fonts.draw_text(
+        buf,
+        w,
+        h,
+        20.0,
+        14.0,
+        "HANDOFF DOCK",
+        16.0,
+        (255, 210, 120, 255),
+    );
+    fonts.draw_text(
+        buf,
+        w,
+        h,
+        20.0,
+        38.0,
+        &format!("session: {session}"),
+        13.0,
+        (235, 235, 240, 255),
+    );
+    let mut short: String = reason.chars().take(46).collect();
+    if reason.chars().count() > 46 {
+        short.push_str("...");
+    }
+    fonts.draw_text(buf, w, h, 20.0, 58.0, &short, 11.0, (200, 200, 210, 255));
+    fonts.draw_text(
+        buf,
+        w,
+        h,
+        20.0,
+        86.0,
+        &format!("[Enter] release   auto-release {auto_ms}ms"),
+        12.0,
+        (160, 200, 255, 255),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -693,6 +1097,19 @@ struct App {
     dock_window: Option<Window>,
     dock_session: Option<String>,
     dock_release_at: Option<Instant>,
+    presenter: Option<WindowPresenter>,
+    fonts: Rc<UiFonts>,
+    find_rect: Option<(PaneId, Rect)>,
+    find_ui: (usize, usize),
+    last_page_title: String,
+    hover_pane: Option<PaneId>,
+    present_sig: Option<(i32, i32, bool, bool)>,
+    present_frames: u32,
+    cursor: Option<(f64, f64)>,
+    dock_presenter: Option<WindowPresenter>,
+    dock_canvas: (usize, usize),
+    dock_dirty: bool,
+    dock_present_logged: bool,
 }
 
 impl App {
@@ -774,6 +1191,19 @@ impl App {
             dock_window: None,
             dock_session: None,
             dock_release_at: None,
+            presenter: None,
+            fonts: Rc::new(UiFonts::load()),
+            find_rect: None,
+            find_ui: (0, 0),
+            last_page_title: String::new(),
+            hover_pane: None,
+            present_sig: None,
+            present_frames: 0,
+            cursor: None,
+            dock_presenter: None,
+            dock_canvas: (0, 0),
+            dock_dirty: false,
+            dock_present_logged: false,
         }
     }
 
@@ -942,6 +1372,9 @@ impl App {
             .find(|p| p.pane == focused)
             .map(|p| p.url.clone())
             .unwrap_or_default();
+        for view in self.views.iter() {
+            view.webview.set_focused(view.pane == focused);
+        }
     }
 
     fn init_servo(&mut self) {
@@ -1097,9 +1530,18 @@ impl App {
   const q = __Q__;
   const adv = __ADV__;
   const w = window;
+  const restore = () => {
+    const old = document.getElementById('__shellFindMark');
+    if (old && old.parentNode) {
+      const parent = old.parentNode;
+      parent.replaceChild(document.createTextNode(old.textContent || ''), old);
+      parent.normalize();
+    }
+  };
   if (!w.__shellFind || w.__shellFind.q !== q) { w.__shellFind = { q: q, idx: 0, count: 0 }; }
   const st = w.__shellFind;
-  if (!q) return JSON.stringify({ count: 0, index: 0 });
+  if (!q) { restore(); return JSON.stringify({ count: 0, index: 0 }); }
+  restore();
   if (adv && st.count > 0) { st.idx = (st.idx + 1) % st.count; } else { st.idx = 0; }
   const root = document.body || document.documentElement;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
@@ -1122,13 +1564,20 @@ impl App {
   if (count > 0 && st.idx >= count) st.idx = 0;
   if (target) {
     try {
-      const range = document.createRange();
-      range.setStart(target, off);
-      range.setEnd(target, Math.min(target.nodeValue.length, off + q.length));
-      const sel = window.getSelection();
-      if (sel) { sel.removeAllRanges(); sel.addRange(range); }
-      const el = target.parentElement;
-      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' });
+      const before = target.nodeValue.slice(0, off);
+      const match = target.nodeValue.slice(off, off + q.length);
+      const after = target.nodeValue.slice(off + q.length);
+      const parent = target.parentNode;
+      const mark = document.createElement('mark');
+      mark.id = '__shellFindMark';
+      mark.style.background = '#ffe600';
+      mark.style.color = '#111111';
+      mark.textContent = match;
+      if (before) parent.insertBefore(document.createTextNode(before), target);
+      parent.insertBefore(mark, target);
+      if (after) parent.insertBefore(document.createTextNode(after), target);
+      parent.removeChild(target);
+      mark.scrollIntoView({ block: 'center' });
     } catch (e) {}
   }
   return JSON.stringify({ count: count, index: st.idx });
@@ -1152,21 +1601,49 @@ impl App {
                 servo.spin_event_loop();
                 std::thread::sleep(Duration::from_millis(4));
             }
-            let scroll_y = eval_js(
-                &view.webview,
-                servo,
-                "String(Math.round(window.scrollY))",
-                800,
-            )
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(0);
-            (count, index, scroll_y)
+            const RECT_JS: &str = r#"(() => {
+  const out = { scrollY: Math.round(window.scrollY), x: 0, y: 0, w: 0, h: 0 };
+  try {
+    const m = document.getElementById('__shellFindMark');
+    if (m) {
+      const r = m.getBoundingClientRect();
+      out.x = r.left; out.y = r.top; out.w = r.width; out.h = r.height;
+    }
+  } catch (e) {}
+  return JSON.stringify(out);
+})()"#;
+            let rect_json: Value = eval_js(&view.webview, servo, RECT_JS, 800)
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let scroll_y = rect_json
+                .get("scrollY")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let rx = rect_json.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let ry = rect_json.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            let rw = rect_json.get("w").and_then(Value::as_f64).unwrap_or(0.0);
+            let rh = rect_json.get("h").and_then(Value::as_f64).unwrap_or(0.0);
+            (count, index, scroll_y, rx, ry, rw, rh)
         };
-        let (count, index, scroll_y) = result;
+        let (count, index, scroll_y, rx, ry, rw, rh) = result;
         self.session.find_open = true;
         self.find_last = Some((query.to_string(), count));
+        self.find_ui = (index, count);
+        let pane_rect = self
+            .session
+            .layout()
+            .into_iter()
+            .find(|(p, _)| *p == self.focused_pane())
+            .map(|(_, r)| r);
+        self.find_rect = match pane_rect {
+            Some(pr) if rw > 0.0 && rh > 0.0 => {
+                Some((self.focused_pane(), Rect::new(pr.x + rx, pr.y + ry, rw, rh)))
+            }
+            _ => None,
+        };
         log(&format!(
-            "find query={query:?} count={count} index={index} scrollY={scroll_y}"
+            "find query={query:?} count={count} index={index} scrollY={scroll_y} rect=({rx:.0},{ry:.0},{rw:.0},{rh:.0})"
         ));
         self.refresh_title();
     }
@@ -1232,18 +1709,296 @@ impl App {
             self.on_text_key(key, repeat);
             return;
         }
-        if repeat {
-            return;
+        if !repeat {
+            if let Some(chord) = self.chord(&key) {
+                if chord == "Ctrl+L" {
+                    self.open_address();
+                    return;
+                }
+                if let Some(action) = self.keymap.resolve(&chord) {
+                    self.apply_action(action, &chord);
+                    return;
+                }
+            }
         }
-        let Some(chord) = self.chord(&key) else {
+        self.forward_key_to_page(key, repeat);
+    }
+
+    fn servo_modifiers(&self) -> Modifiers {
+        let mut m = Modifiers::empty();
+        if self.modifiers.control_key() {
+            m |= Modifiers::CONTROL;
+        }
+        if self.modifiers.shift_key() {
+            m |= Modifiers::SHIFT;
+        }
+        if self.modifiers.alt_key() {
+            m |= Modifiers::ALT;
+        }
+        if self.modifiers.super_key() {
+            m |= Modifiers::META;
+        }
+        m
+    }
+
+    fn servo_key_from_winit(key: &Key) -> Option<(servo::Key, Code)> {
+        match key {
+            Key::Character(c) => {
+                let ch = c.chars().next().unwrap_or('a');
+                let lower = ch.to_ascii_lowercase();
+                let code = match lower {
+                    'a' => Code::KeyA,
+                    'b' => Code::KeyB,
+                    'c' => Code::KeyC,
+                    'd' => Code::KeyD,
+                    'e' => Code::KeyE,
+                    'f' => Code::KeyF,
+                    'g' => Code::KeyG,
+                    'h' => Code::KeyH,
+                    'i' => Code::KeyI,
+                    'j' => Code::KeyJ,
+                    'k' => Code::KeyK,
+                    'l' => Code::KeyL,
+                    'm' => Code::KeyM,
+                    'n' => Code::KeyN,
+                    'o' => Code::KeyO,
+                    'p' => Code::KeyP,
+                    'q' => Code::KeyQ,
+                    'r' => Code::KeyR,
+                    's' => Code::KeyS,
+                    't' => Code::KeyT,
+                    'u' => Code::KeyU,
+                    'v' => Code::KeyV,
+                    'w' => Code::KeyW,
+                    'x' => Code::KeyX,
+                    'y' => Code::KeyY,
+                    'z' => Code::KeyZ,
+                    '0' => Code::Digit0,
+                    '1' => Code::Digit1,
+                    '2' => Code::Digit2,
+                    '3' => Code::Digit3,
+                    '4' => Code::Digit4,
+                    '5' => Code::Digit5,
+                    '6' => Code::Digit6,
+                    '7' => Code::Digit7,
+                    '8' => Code::Digit8,
+                    '9' => Code::Digit9,
+                    ' ' => Code::Space,
+                    '-' => Code::Minus,
+                    '=' => Code::Equal,
+                    '.' => Code::Period,
+                    ',' => Code::Comma,
+                    '/' => Code::Slash,
+                    _ => Code::Unidentified,
+                };
+                Some((servo::Key::Character(c.to_string()), code))
+            }
+            Key::Named(n) => {
+                let (sk, code) = match n {
+                    NamedKey::Enter => (servo::NamedKey::Enter, Code::Enter),
+                    NamedKey::Tab => (servo::NamedKey::Tab, Code::Tab),
+                    NamedKey::Escape => (servo::NamedKey::Escape, Code::Escape),
+                    NamedKey::Backspace => (servo::NamedKey::Backspace, Code::Backspace),
+                    NamedKey::Delete => (servo::NamedKey::Delete, Code::Delete),
+                    NamedKey::ArrowUp => (servo::NamedKey::ArrowUp, Code::ArrowUp),
+                    NamedKey::ArrowDown => (servo::NamedKey::ArrowDown, Code::ArrowDown),
+                    NamedKey::ArrowLeft => (servo::NamedKey::ArrowLeft, Code::ArrowLeft),
+                    NamedKey::ArrowRight => (servo::NamedKey::ArrowRight, Code::ArrowRight),
+                    NamedKey::Home => (servo::NamedKey::Home, Code::Home),
+                    NamedKey::End => (servo::NamedKey::End, Code::End),
+                    NamedKey::PageUp => (servo::NamedKey::PageUp, Code::PageUp),
+                    NamedKey::PageDown => (servo::NamedKey::PageDown, Code::PageDown),
+                    NamedKey::Space => {
+                        return Some((servo::Key::Character(" ".to_string()), Code::Space));
+                    }
+                    _ => return None,
+                };
+                Some((servo::Key::Named(sk), code))
+            }
+            _ => None,
+        }
+    }
+
+    fn forward_key_to_page(&mut self, key: Key, repeat: bool) {
+        let Some((servo_key, code)) = Self::servo_key_from_winit(&key) else {
             return;
         };
-        if chord == "Ctrl+L" {
-            self.open_address();
+        let mods = self.servo_modifiers();
+        let focused = self.focused_pane();
+        let Some(view) = self.views.iter().find(|v| v.pane == focused) else {
+            return;
+        };
+        let down = KeyboardEvent::new_without_event(
+            KeyState::Down,
+            servo_key.clone(),
+            code,
+            Location::Standard,
+            mods,
+            repeat,
+            false,
+        );
+        view.webview.notify_input_event(InputEvent::Keyboard(down));
+        let up = KeyboardEvent::new_without_event(
+            KeyState::Up,
+            servo_key,
+            code,
+            Location::Standard,
+            mods,
+            false,
+            false,
+        );
+        view.webview.notify_input_event(InputEvent::Keyboard(up));
+    }
+
+    fn pane_at_canvas(&self, cx: f64, cy: f64) -> Option<(PaneId, f64, f64, Rect)> {
+        for (pane, rect) in self.session.layout() {
+            if rect.contains(cx, cy) {
+                let t = PaneTransform::new(rect, 1.0, (0.0, 0.0), 1.0);
+                let (dx, dy) = t.window_to_device(cx, cy);
+                return Some((pane, dx, dy, rect));
+            }
+        }
+        None
+    }
+
+    fn canvas_coords(&self, px: f64, py: f64) -> (f64, f64) {
+        let (ww, wh) = self
+            .presenter
+            .as_ref()
+            .map(|p| p.size())
+            .unwrap_or((WIDTH as i32, HEIGHT as i32));
+        (
+            px * WIDTH as f64 / ww.max(1) as f64,
+            py * HEIGHT as f64 / wh.max(1) as f64,
+        )
+    }
+
+    fn focus_pane(&mut self, pane: PaneId, why: &str) {
+        if pane == self.focused_pane() {
             return;
         }
-        if let Some(action) = self.keymap.resolve(&chord) {
-            self.apply_action(action, &chord);
+        self.session.focus(pane);
+        self.sync_views();
+        log(&format!(
+            "focus pane={} via={why} panes={} views={}",
+            pane.0,
+            self.session.panes.len(),
+            self.views.len()
+        ));
+    }
+
+    fn handle_cursor_moved(&mut self, px: f64, py: f64) {
+        let (cx, cy) = self.canvas_coords(px, py);
+        let hit = self.pane_at_canvas(cx, cy);
+        let new_pane = hit.map(|(p, _, _, _)| p);
+        if let Some((pane, dx, dy, _)) = hit {
+            if let Some(view) = self.views.iter().find(|v| v.pane == pane) {
+                view.webview
+                    .notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
+                        WebViewPoint::Device(DevicePoint::new(dx as f32, dy as f32)),
+                    )));
+            }
+        }
+        if new_pane != self.hover_pane {
+            if let Some(old) = self.hover_pane {
+                if let Some(view) = self.views.iter().find(|v| v.pane == old) {
+                    view.webview
+                        .notify_input_event(InputEvent::MouseLeftViewport(
+                            servo::MouseLeftViewportEvent::default(),
+                        ));
+                }
+            }
+            self.hover_pane = new_pane;
+        }
+    }
+
+    fn handle_mouse_button(&mut self, state: ElementState, button: WinitMouseButton) {
+        let Some(pos) = self.cursor else {
+            return;
+        };
+        let (cx, cy) = self.canvas_coords(pos.0, pos.1);
+        let Some((pane, dx, dy, _)) = self.pane_at_canvas(cx, cy) else {
+            return;
+        };
+        if state == ElementState::Pressed {
+            self.focus_pane(pane, "click");
+        }
+        let button = match button {
+            WinitMouseButton::Left => MouseButton::Primary,
+            WinitMouseButton::Right => MouseButton::Secondary,
+            WinitMouseButton::Middle => MouseButton::Auxiliary,
+            _ => return,
+        };
+        let action = if state == ElementState::Pressed {
+            MouseButtonAction::Down
+        } else {
+            MouseButtonAction::Up
+        };
+        let point = WebViewPoint::Device(DevicePoint::new(dx as f32, dy as f32));
+        if let Some(view) = self.views.iter().find(|v| v.pane == pane) {
+            view.webview
+                .notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point)));
+            view.webview
+                .notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+                    action, button, point,
+                )));
+        }
+        log(&format!(
+            "mouse button={button:?} action={action:?} pane={} x={dx:.0} y={dy:.0}",
+            pane.0
+        ));
+    }
+
+    fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        let Some(pos) = self.cursor else {
+            return;
+        };
+        let (cx, cy) = self.canvas_coords(pos.0, pos.1);
+        let Some((pane, dx, dy, _)) = self.pane_at_canvas(cx, cy) else {
+            return;
+        };
+        let (wx, wy, mode) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => {
+                ((x * 76.0) as f64, (y * 76.0) as f64, WheelMode::DeltaLine)
+            }
+            MouseScrollDelta::PixelDelta(p) => (p.x, p.y, WheelMode::DeltaPixel),
+        };
+        let point = WebViewPoint::Device(DevicePoint::new(dx as f32, dy as f32));
+        let wheel = WheelEvent::new(
+            WheelDelta {
+                x: wx,
+                y: wy,
+                z: 0.0,
+                mode,
+            },
+            point,
+            self.servo_modifiers(),
+        );
+        if let Some(view) = self.views.iter().find(|v| v.pane == pane) {
+            view.webview.notify_input_event(InputEvent::Wheel(wheel));
+        }
+        log(&format!(
+            "mouse wheel dy={wy:.0} mode={mode:?} pane={} x={dx:.0} y={dy:.0}",
+            pane.0
+        ));
+    }
+
+    fn handle_ime(&mut self, ime: Ime) {
+        let focused = self.focused_pane();
+        let Some(view) = self.views.iter().find(|v| v.pane == focused) else {
+            return;
+        };
+        match ime {
+            Ime::Commit(text) => {
+                log(&format!("ime commit text={text:?} pane={}", focused.0));
+                view.webview
+                    .notify_input_event(InputEvent::Ime(ImeEvent::Commit(text)));
+            }
+            Ime::Disabled => {
+                view.webview
+                    .notify_input_event(InputEvent::Ime(ImeEvent::Dismissed));
+            }
+            _ => {}
         }
     }
 
@@ -1365,15 +2120,6 @@ impl App {
         }
     }
 
-    fn mode_color(&self) -> (f32, f32, f32, f32) {
-        match self.mode {
-            InputMode::Normal => (0.13, 0.15, 0.20, 1.0),
-            InputMode::Address(_) => (1.0, 0.55, 0.10, 1.0),
-            InputMode::Find(_) => (0.10, 0.70, 0.80, 1.0),
-            InputMode::Palette => (0.60, 0.30, 0.90, 1.0),
-        }
-    }
-
     fn readback_composite(&mut self) {
         let layout = self.session.layout();
         let mut buf = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
@@ -1454,6 +2200,147 @@ impl App {
                 blue
             ));
         }
+        self.draw_ui_overlay(&mut buf);
+        if let Some(presenter) = self.presenter.as_mut() {
+            let (pr, pb, pbright, ptotal) = presenter.present(&buf);
+            self.present_frames = presenter.present_frames;
+            let (ww, wh) = presenter.size();
+            let sig = (ww, wh, pr > 0, pb > 0);
+            if self.present_sig != Some(sig) || presenter.present_frames == 1 {
+                self.present_sig = Some(sig);
+                log(&format!(
+                    "present frames={} size={}x{} canvas={}x{} red={} blue={} bright={} total={}",
+                    presenter.present_frames, ww, wh, WIDTH, HEIGHT, pr, pb, pbright, ptotal
+                ));
+            }
+        }
+    }
+
+    fn draw_ui_overlay(&self, buf: &mut [u8]) {
+        let ui_w = WIDTH as usize;
+        let ui_h = HEIGHT as usize;
+        let fonts = self.fonts.clone();
+        if let Some((_, r)) = self.find_rect {
+            let rx = r.x.round() as i32;
+            let ry = r.y.round() as i32;
+            let rw = r.w.round().max(6.0) as i32;
+            let rh = r.h.round().max(10.0) as i32;
+            fill_rect(
+                buf,
+                ui_w,
+                ui_h,
+                rx - 1,
+                ry - 1,
+                rw + 2,
+                rh + 2,
+                (255, 200, 0, 130),
+            );
+            fill_rect(buf, ui_w, ui_h, rx, ry, rw, rh, (255, 235, 59, 80));
+        }
+        let bar_h = 18;
+        let (mr, mg, mb) = match &self.mode {
+            InputMode::Normal => (34, 38, 51),
+            InputMode::Address(_) => (255, 140, 26),
+            InputMode::Find(_) => (26, 179, 204),
+            InputMode::Palette => (153, 77, 230),
+        };
+        fill_rect(
+            buf,
+            ui_w,
+            ui_h,
+            0,
+            0,
+            WIDTH as i32,
+            bar_h,
+            (mr, mg, mb, 240),
+        );
+        let bar_text = match &self.mode {
+            InputMode::Normal => format!("NORMAL  {}", self.current_url),
+            InputMode::Address(q) => format!("ADDR: {q}_   (Enter open  Esc cancel)"),
+            InputMode::Find(q) => format!(
+                "FIND: {q}_  {}/{}  (Enter next  Esc close)",
+                if self.find_ui.1 > 0 {
+                    self.find_ui.0 + 1
+                } else {
+                    0
+                },
+                self.find_ui.1
+            ),
+            InputMode::Palette => format!(
+                "PALETTE: {}  (Up/Down  Enter run  Esc cancel)",
+                self.session.palette.query()
+            ),
+        };
+        fonts.draw_text(
+            buf,
+            ui_w,
+            ui_h,
+            6.0,
+            2.0,
+            &bar_text,
+            13.0,
+            (255, 255, 255, 255),
+        );
+        let hud = format!(
+            "panes={} views={} frames={} focused={}",
+            self.session.panes.len(),
+            self.views.len(),
+            self.frames,
+            self.focused_pane().0
+        );
+        let hud_w = hud.chars().count() as f32 * 6.2;
+        fonts.draw_text(
+            buf,
+            ui_w,
+            ui_h,
+            WIDTH as f32 - hud_w - 6.0,
+            3.0,
+            &hud,
+            11.0,
+            (230, 235, 245, 255),
+        );
+        if let InputMode::Palette = self.mode {
+            let results = self.session.palette.results();
+            let selected = self
+                .session
+                .palette
+                .selected()
+                .map(|e| e.session_id.clone());
+            let mut y = 20.0f32;
+            for e in results.iter().take(8) {
+                let is_sel = selected.as_deref() == Some(e.session_id.as_str());
+                fill_rect(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    0,
+                    y as i32,
+                    WIDTH as i32,
+                    18,
+                    if is_sel {
+                        (60, 70, 110, 235)
+                    } else {
+                        (24, 26, 34, 225)
+                    },
+                );
+                let line = format!("{}{}  {}", if is_sel { "> " } else { "  " }, e.title, e.url);
+                fonts.draw_text(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    6.0,
+                    y + 2.0,
+                    &line,
+                    12.0,
+                    if is_sel {
+                        (255, 230, 160, 255)
+                    } else {
+                        (220, 225, 235, 255)
+                    },
+                );
+                y += 19.0;
+            }
+        }
     }
 
     fn drain_events(&mut self, event_loop: &ActiveEventLoop) {
@@ -1486,6 +2373,20 @@ impl App {
                                 "dock window created id={:?} session={session_id}",
                                 w.id()
                             ));
+                            match WindowPresenter::new(&w, 360, 120) {
+                                Ok(p) => {
+                                    log(&format!(
+                                        "dock presenter ready size={}x{} canvas=360x120",
+                                        p.size().0,
+                                        p.size().1
+                                    ));
+                                    self.dock_presenter = Some(p);
+                                    self.dock_canvas = (360, 120);
+                                    self.dock_dirty = true;
+                                    self.dock_present_logged = false;
+                                }
+                                Err(e) => eprintln!("[shell-launch] dock presenter failed: {e}"),
+                            }
                             self.dock_window = Some(w);
                         }
                         Err(e) => eprintln!("[shell-launch] dock window failed: {e}"),
@@ -1522,8 +2423,64 @@ impl App {
         }
         if let Some(w) = self.dock_window.take() {
             drop(w);
+            self.dock_presenter = None;
+            self.dock_dirty = false;
             log("dock window closed");
         }
+    }
+
+    fn present_dock(&mut self) {
+        if !self.dock_dirty {
+            return;
+        }
+        let (cw, ch) = self.dock_canvas;
+        if cw == 0 || ch == 0 {
+            return;
+        }
+        let Some(presenter) = self.dock_presenter.as_mut() else {
+            return;
+        };
+        let session = self.dock_session.clone().unwrap_or_default();
+        let reason = self
+            .session
+            .dock
+            .entries()
+            .first()
+            .map(|e| e.reason.clone())
+            .unwrap_or_else(|| "handoff-suspended".to_string());
+        let mut buf = vec![0u8; cw * ch * 4];
+        draw_dock_canvas(
+            &mut buf,
+            cw,
+            ch,
+            &self.fonts,
+            &session,
+            &reason,
+            self.cli.auto_release_ms,
+        );
+        let mut highlight = 0usize;
+        for px in buf.chunks_exact(4) {
+            if px[0] > 200 && px[1] > 140 && px[2] < 110 {
+                highlight += 1;
+            }
+        }
+        let (red, blue, bright, total) = presenter.present(&buf);
+        if !self.dock_present_logged {
+            self.dock_present_logged = true;
+            log(&format!(
+                "dock present size={}x{} canvas={}x{} highlight_pixels={} total_pixels={} bright={} red={} blue={}",
+                presenter.size().0,
+                presenter.size().1,
+                cw,
+                ch,
+                highlight,
+                total,
+                bright,
+                red,
+                blue
+            ));
+        }
+        self.dock_dirty = false;
     }
 
     fn step(&mut self) {
@@ -1531,15 +2488,13 @@ impl App {
             return;
         };
         let focused = self.focused_pane();
-        let bar_color = self.mode_color();
+        let mut any_dirty = false;
         servo.spin_event_loop();
         for view in self.views.iter_mut() {
             if view.delegate.dirty.replace(false) {
                 view.webview.paint();
                 view.context.present();
-                if view.pane == focused {
-                    draw_top_bar(&view.context, bar_color);
-                }
+                any_dirty = true;
             }
         }
         for view in self.views.iter() {
@@ -1558,20 +2513,27 @@ impl App {
             }
         }
         if matches!(self.mode, InputMode::Normal) {
-            if let Some(view) = self.views.iter().find(|v| v.pane == focused) {
-                if let Some(page_title) = view.webview.page_title() {
-                    if !page_title.is_empty() {
-                        let expected = format!("{page_title} — shell-launch");
-                        if let Some(w) = &self.window {
-                            if w.title() != expected {
-                                w.set_title(&expected);
-                            }
+            let page_title = self
+                .views
+                .iter()
+                .find(|v| v.pane == focused)
+                .and_then(|v| v.webview.page_title());
+            if let Some(page_title) = page_title {
+                if !page_title.is_empty() {
+                    if page_title != self.last_page_title {
+                        self.last_page_title = page_title.clone();
+                        log(&format!("page title={page_title:?}"));
+                    }
+                    let expected = format!("{page_title} — shell-launch");
+                    if let Some(w) = &self.window {
+                        if w.title() != expected {
+                            w.set_title(&expected);
                         }
                     }
                 }
             }
         }
-        if self.frames % 10 == 0 || self.should_finish() {
+        if any_dirty || self.frames % 10 == 0 || self.should_finish() {
             self.readback_composite();
         }
         self.servo = Some(servo);
@@ -1606,7 +2568,7 @@ impl App {
             .map(|(q, c)| format!("{q}={c}"))
             .unwrap_or_default();
         log(&format!(
-            "frames={} fences_ok={} gl_fences_ok={} panes={} views={} focused={} active_surfaces={} pixels={} non_blank={} red={} blue={} complete={} title={:?} load_status={:?} url={} find={} handoff={} exit={}",
+            "frames={} fences_ok={} gl_fences_ok={} panes={} views={} focused={} active_surfaces={} pixels={} non_blank={} red={} blue={} complete={} title={:?} load_status={:?} url={} find={} handoff={} present={} exit={}",
             self.frames,
             self.fences_ok,
             self.gl_fences_ok,
@@ -1624,6 +2586,7 @@ impl App {
             self.current_url,
             find,
             self.mcp_summary.as_deref().unwrap_or("none"),
+            self.present_frames,
             self.exit_code
         ));
         event_loop.exit();
@@ -1644,6 +2607,18 @@ impl ApplicationHandler for App {
             match event_loop.create_window(attrs) {
                 Ok(w) => {
                     log(&format!("window created id={:?}", w.id()));
+                    let _ = w.set_ime_allowed(true);
+                    match WindowPresenter::new(&w, WIDTH, HEIGHT) {
+                        Ok(p) => {
+                            log(&format!(
+                                "presenter ready size={}x{} canvas={WIDTH}x{HEIGHT}",
+                                p.size().0,
+                                p.size().1
+                            ));
+                            self.presenter = Some(p);
+                        }
+                        Err(e) => eprintln!("[shell-launch] presenter failed: {e}"),
+                    }
                     self.window = Some(w);
                 }
                 Err(e) => {
@@ -1662,6 +2637,37 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if Some(id) == self.dock_window.as_ref().map(|w| w.id()) {
+            match event {
+                WindowEvent::CloseRequested => {
+                    self.dock_release_at = Some(Instant::now());
+                }
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            logical_key,
+                            state: ElementState::Pressed,
+                            ..
+                        },
+                    ..
+                } => match logical_key {
+                    Key::Named(NamedKey::Enter) => {
+                        log("dock key Enter -> release");
+                        self.dock_release_at = Some(Instant::now());
+                    }
+                    Key::Named(NamedKey::Escape) => {
+                        if let Some(s) = self.dock_session.clone() {
+                            let _ = self.session.escape_to_external(&s);
+                        }
+                        log("dock key Escape -> external escape + release");
+                        self.dock_release_at = Some(Instant::now());
+                    }
+                    _ => {}
+                },
+                WindowEvent::RedrawRequested => {
+                    self.dock_dirty = true;
+                }
+                _ => {}
+            }
             return;
         }
         if Some(id) != self.window.as_ref().map(|w| w.id()) {
@@ -1680,12 +2686,18 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => self.on_key(logical_key, repeat),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = Some((position.x, position.y));
+                self.handle_cursor_moved(position.x, position.y);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.handle_mouse_button(state, button);
+            }
+            WindowEvent::MouseWheel { delta, .. } => self.handle_mouse_wheel(delta),
+            WindowEvent::Ime(ime) => self.handle_ime(ime),
             WindowEvent::Resized(size) => {
-                if (size.width, size.height) != (WIDTH, HEIGHT) && self.readback_count == 0 {
-                    log(&format!(
-                        "window resized physical={}x{} (offscreen canvas stays {WIDTH}x{HEIGHT})",
-                        size.width, size.height
-                    ));
+                if let Some(p) = self.presenter.as_mut() {
+                    p.resize(size.width, size.height);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -1702,6 +2714,7 @@ impl ApplicationHandler for App {
         self.drain_events(event_loop);
         self.tick_dock_release();
         self.step();
+        self.present_dock();
         if let Some(w) = &self.window {
             w.request_redraw();
         }

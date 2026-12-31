@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# shell-launch 回归（WSL2 Xvfb + xdotool）：地址栏 / 页内查找滚动高亮 / 命令面板 / 平铺键位 /
-# 每窗格独立 WebView 多窗格合成（红/蓝两页分屏）/ 工作区持久化 / 可选 Handoff Dock。
+# shell-launch 回归（WSL2 Xvfb + xdotool）：
+#   - 窗口上屏（widget surface + CPU 合成缓冲上传，`present frames=… red=… blue=…`）与自绘文字顶栏/查找高亮
+#   - 鼠标滚轮/点击/键盘输入路由到真实 WebView（页面标题回显 `Scroll:…` / `Typed:abc`）
+#   - 页内查找（3 处命中，DOM `<mark>` 高亮 + scrollIntoView，Enter 下一个命中）
+#   - 命令面板 / 平铺键位 / 每窗格独立 WebView 多窗格合成（红/蓝两页分屏）/ 工作区持久化 / 可选 Handoff Dock 自绘。
 #
 # 用法：
 #   ./regression.sh
 #   SHELL_LAUNCH_MCP=/root/g3/bin/browserd-mcp SHELL_LAUNCH_BRIDGE=/root/g3/bin/servo-bridge \
-#   SHELL_LAUNCH_SPOOL=/tmp/shell-launch-spool ./regression.sh    # 追加 Handoff Dock + handoff.release 断言
+#   SHELL_LAUNCH_SPOOL=/tmp/shell-launch-spool ./regression.sh    # 追加 Handoff Dock 自绘 + handoff.release 断言
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -32,11 +35,13 @@ fi
 PAGE_DIR="$(mktemp -d)"
 cat > "$PAGE_DIR/index.html" <<'HTML'
 <!doctype html><html><head><title>Shell Launch Regression</title>
-<style>body{margin:0}div{height:1200px}p{margin:20px}</style></head>
+<style>body{margin:0;font-family:sans-serif}div.blk{height:1200px}p{margin:20px}#q{position:fixed;top:40px;left:20px;width:220px;height:30px;font-size:16px;z-index:10}</style></head>
 <body>
-<div><p>first needle-item here</p></div>
-<div><p>second needle-item here</p></div>
-<div><p>third needle-item here</p></div>
+<input id="q" oninput="document.title='Typed:'+this.value">
+<div class="blk"><p>first needle-item here</p></div>
+<div class="blk"><p>second needle-item here</p></div>
+<div class="blk"><p>third needle-item here</p></div>
+<script>window.addEventListener('scroll', () => { if (!document.title.startsWith('Typed:')) document.title = 'Scroll:' + Math.round(window.scrollY); });</script>
 </body></html>
 HTML
 cat > "$PAGE_DIR/red.html" <<'HTML'
@@ -62,7 +67,7 @@ export DISPLAY="$DISPLAY_NUM"
 unset WAYLAND_DISPLAY
 
 rm -f "$WS" "$LOG" "$LOG2"
-ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 16 --workspace "$WS")
+ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 18 --workspace "$WS")
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then
   ARGS+=(--mcp "$SHELL_LAUNCH_MCP" --bridge "${SHELL_LAUNCH_BRIDGE:-/root/g3/bin/servo-bridge}" --spool "${SHELL_LAUNCH_SPOOL:-/tmp/shell-launch-spool}")
 fi
@@ -86,21 +91,43 @@ if [ -z "$WID" ]; then
 fi
 
 xdotool windowfocus --sync "$WID" 2>/dev/null || true
+sleep 1.0
+
+# 鼠标滚轮 → 页面滚动（onscroll 把 scrollY 写进 title）
+xdotool mousemove --window "$WID" 400 300
+sleep 0.2
+xdotool click 5
+sleep 0.25
+xdotool click 5
+sleep 0.7
+
+# 鼠标点击输入框 + 键盘输入 → 页面 input 收到字符（title 回显 Typed:abc）
+xdotool mousemove --window "$WID" 80 55
+sleep 0.2
+xdotool click 1
+sleep 0.4
+xdotool type --delay 40 "abc"
 sleep 0.8
 
-# M2: 页内查找（3 处命中；Enter 滚动到第 1 处，再 Enter 到第 2 处并滚动）
+# 点击页面空白处让 input 失焦，再进入查找
+xdotool mousemove --window "$WID" 500 400
+sleep 0.1
+xdotool click 1
+sleep 0.3
+
+# 页内查找（3 处命中；Enter 滚动到第 1 处，再 Enter 到第 2 处并滚动）
 xdotool key ctrl+f
 sleep 0.2
 xdotool type --delay 30 "needle-item"
 sleep 0.2
 xdotool key Return
-sleep 0.6
+sleep 0.7
 xdotool key Return
 sleep 0.8
 xdotool key Escape
 sleep 0.2
 
-# M2: 命令面板 → Split Horizontal（2 窗格，新窗格获得焦点）
+# 命令面板 → Split Horizontal（2 窗格，新窗格获得焦点）
 xdotool key ctrl+shift+p
 sleep 0.3
 xdotool type --delay 30 "split"
@@ -116,7 +143,7 @@ sleep 0.2
 xdotool key Return
 sleep 1.2
 
-# 聚焦左窗格并导航到红色页 → 两窗格同时可见（红/蓝合成）
+# 聚焦左窗格并导航到红色页 → 两窗格同时可见（红/蓝合成 + 上屏）
 xdotool key alt+h
 sleep 0.3
 xdotool key ctrl+l
@@ -126,7 +153,7 @@ sleep 0.2
 xdotool key Return
 sleep 1.6
 
-# M3: 平铺键位（split-v → 3 窗格，聚焦左，关闭 → 2 窗格）
+# 平铺键位（split-v → 3 窗格，聚焦左，关闭 → 2 窗格）
 xdotool key ctrl+shift+v
 sleep 0.5
 xdotool key alt+h
@@ -134,7 +161,7 @@ sleep 0.3
 xdotool key ctrl+shift+w
 sleep 0.5
 
-# M2: 地址栏导航（无 scheme 的本地地址 → http://）
+# 地址栏导航（无 scheme 的本地地址 → http://）
 xdotool key ctrl+l
 sleep 0.2
 xdotool type --delay 20 "127.0.0.1:$PORT/index.html"
@@ -145,7 +172,7 @@ sleep 1.2
 wait "$APP_PID"
 APP_EXIT=$?
 
-# M3: 用同一 workspace 重启，检查恢复（2 窗格 → 2 个 WebView）
+# 用同一 workspace 重启，检查恢复（2 窗格 → 2 个 WebView + 上屏）
 "$BIN" about:blank --frames 5 --seconds 2 --workspace "$WS" > "$LOG2" 2>&1
 RESTORE_EXIT=$?
 
@@ -178,10 +205,16 @@ check2() {
   fi
 }
 
+check "presenter ready size=800x600 canvas=800x600"
+check_re '^\[shell-launch\] present frames=1 size=800x600 canvas=800x600 red=0 blue=0 bright=[1-9][0-9]* total=480000$'
+check_re 'page title="Scroll:[1-9][0-9]*"'
+check "mouse wheel dy=-76 mode=DeltaLine pane=1"
+check "mouse button=Primary action=Down pane=1 x=80 y=55"
+check "page title=\"Typed:abc\""
 check "address open"
 check 'find query="needle-item" count=3 index=0'
 check 'find query="needle-item" count=3 index=1'
-check_re 'find query="needle-item" count=3 index=1 scrollY=[1-9][0-9]*'
+check_re 'find query="needle-item" count=3 index=1 scrollY=[1-9][0-9]* rect=\([0-9]+,[0-9]+,[1-9][0-9]*,[1-9][0-9]*\)'
 check "find cancel"
 check "palette open"
 check "palette exec cmd:split-h"
@@ -193,14 +226,16 @@ check_re 'key Ctrl\+Shift\+W -> ClosePane ok=true panes=2'
 check "navigate url=http://127.0.0.1:$PORT/blue.html"
 check "navigate url=http://127.0.0.1:$PORT/red.html"
 check_re 'composite views=2 panes=2 composited=2 pixels=480000 non_blank=[1-9][0-9]* red=[1-9][0-9]* blue=[1-9][0-9]*'
+check_re 'present frames=[0-9]+ size=800x600 canvas=800x600 red=[1-9][0-9]* blue=[1-9][0-9]* bright=[1-9][0-9]* total=480000'
 check "navigate url=http://127.0.0.1:$PORT/index.html"
 check "workspace saved"
-check_re '^\[shell-launch\] frames=[0-9]+ fences_ok=[0-9]+ gl_fences_ok=[0-9]+ panes=2 views=2 focused=[0-9]+ active_surfaces=2 pixels=480000 non_blank=[1-9][0-9]* red=[0-9]+ blue=[0-9]+ complete=true .* find=needle-item=3 .* exit=0$'
+check_re '^\[shell-launch\] frames=[0-9]+ fences_ok=[0-9]+ gl_fences_ok=[0-9]+ panes=2 views=2 focused=[0-9]+ active_surfaces=2 pixels=480000 non_blank=[1-9][0-9]* red=[0-9]+ blue=[0-9]+ complete=true .* find=needle-item=3 .* present=[1-9][0-9]* exit=0$'
 check "fences_ok="
 
 check2 "workspace restored"
 check2 "view created pane=2"
 check2 "composite views=2 panes=2 composited=2"
+check2 "present frames=1 size=800x600 canvas=800x600"
 check2 "[shell-launch] frames="
 
 SAVED="$(grep -o 'workspace saved path=[^ ]* panes=[0-9]* focused=[0-9]*' "$LOG" | head -1)"
@@ -216,6 +251,8 @@ fi
 
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then
   check "dock window created"
+  check_re 'dock presenter ready size=[0-9]+x[0-9]+ canvas=360x120'
+  check_re 'dock present size=[0-9]+x[0-9]+ canvas=360x120 highlight_pixels=[1-9][0-9]* total_pixels=[1-9][0-9]*'
   check "dock release action="
   check "dock window closed"
   check "handoff.release released=true"

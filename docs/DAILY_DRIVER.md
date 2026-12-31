@@ -1,6 +1,6 @@
 # 日常入口（daily driver）设计：`tools/shell-launch`
 
-> 状态：**M1–M5 全部实现并实跑通过（2026-12-31）**：M1–M4 含每窗格独立 WebView 多窗格合成与查找滚动高亮（WSL2 Xvfb 回归 `LAUNCH_REGRESSION_EXIT=0`），M5 Windows 原生 `shell-launch.exe` 实跑 `example.com` / 红色 data 页 / 红蓝两窗格工作区恢复（见 §3 与 §4.3）。目的：把 `human-shell` 从「smoke 工具 + 平台无关核心」推进到「自己每天真的能启动、能开页、能接管」的桌面入口（总书 6.4 动机优先）。
+> 状态：**M1–M5 全部实现并实跑通过（2026-12-31），并已续做「真正上屏 + 输入路由 + 文字 UI + Dock 自绘」（§4.4）**：M1–M4 含每窗格独立 WebView 多窗格合成与查找滚动高亮（WSL2 Xvfb 回归 `LAUNCH_REGRESSION_EXIT=0`），M5 Windows 原生 `shell-launch.exe` 实跑 `example.com` / 红色 data 页 / 红蓝两窗格工作区恢复（见 §3 与 §4.3）；§4.4 让窗口真正显示合成画面、把鼠标滚轮/点击/键盘输入路由到 WebView、用 `ab_glyph` 渲染顶栏/HUD/面板文字、查找用 DOM `<mark>` 高亮、Handoff Dock 自绘。目的：把 `human-shell` 从「smoke 工具 + 平台无关核心」推进到「自己每天真的能启动、能开页、能接管」的桌面入口（总书 6.4 动机优先）。
 >
 > M1 实现说明：`tools/shell-launch` 先走**进程内 Servo `RenderingContext`**（与 `tools/shell-servo-smoke` 同一条已证明的渲染接线），单窗格 + `ShellSession`，不依赖外部 `servo-bridge`/MCP 即可打开真实页面；`browserd-mcp` 接线与多会话留到 M2/M4（届时补 `--mcp` 与 `handoff`）。
 > 现有可复用件：`tools/winit-smoke`（winit 0.30 真实窗口 + 键位 + 合成面 + Handoff Dock 闭环）、`tools/shell-servo-smoke`（`RenderingContext` 直接接线 + GL Fence + 4 窗格 GPU 合成）、`shell-app` 的 `ShellSession`（平铺 / 帧调度 / 命令面板 / Handoff Dock / SplitDelegate / MemoryArbiter / 工作区持久化）、`shell-compositor`（显存预算 + Fence）、`servo-core` 的 `browserd-mcp`（stdio JSON-RPC）与 `servo-bridge`（真实 `WebView`）。
@@ -177,10 +177,42 @@ cargo build -j 2 --offline --config "patch.crates-io.servo.path='D:/capy-build/g
 
 结论：M5 完成——Windows 原生 WGL 下 `shell-launch.exe` 可创建真实 winit 窗口、加载真实站点（`Example Domain`、`Complete`）、红色测试页 `red=476118`、恢复两窗格工作区后两个独立 WebView 同时渲染红/蓝页并合成（`red=238400 blue=240000`），全部退出码 0。Windows 侧未跑 xdotool 键盘交互回归（Xvfb 回归在 WSL2 上覆盖 M2–M4）。
 
+## 4.4 窗口上屏 + 输入路由 + 文字 UI + Dock 自绘（2026-12-31 续）
+
+**参考的先进经验**：① Servo 官方 `components/servo/examples/winit_minimal.rs` 的嵌入范式（`WindowRenderingContext` 绑定 winit 窗口、`webview.paint()` + `RenderingContext::present()` 上屏、`webview.notify_input_event(InputEvent::MouseMove/MouseButton/Wheel/Keyboard/Ime)` 逐事件转发）；② 本仓 `tools/winit-smoke` 的 `DockRenderer`（surfman `SurfaceType::Widget` + 原生窗口句柄 + `present_bound_surface` 在 WSL2 Xvfb 与 Windows WGL 均实跑通过）与 `tools/shell-servo-smoke` 的 `CompositeTarget`（纹理 + FBO + `glBlitFramebuffer`）；③ CEF/Electron OSR 的通行架构（离屏渲染 → 合成 → present 到宿主窗口，输入事件由宿主按坐标转发）。据此把 `shell-launch` 从「离屏回读验证版」推进到「窗口里真正能看到、能点击/滚动/输入」：
+
+- **上屏（`WindowPresenter`）**：用 winit 窗口句柄经 `connection.create_native_widget_from_window_handle` 创建 surfman `SurfaceType::Widget` 上下文；创建 800×600 RGBA8 画布纹理 + FBO。每帧 `present(buf)`：行翻转 → `glTexSubImage2D` → `glBlitFramebuffer(0,0,800,600 → 0,0,win_w,win_h, LINEAR)` 铺满窗口 → 从窗口默认帧缓冲 `glReadPixels` 统计 red/blue/bright（证明实际画到窗口上的像素）→ `present_bound_surface` swap。`WindowEvent::Resized` 走 `resize_bound_surface` 同步窗口物理尺寸；逻辑画布固定 800×600，输入坐标按 `win_w/800, win_h/600` 映射（1.5× DPI / 任意窗口尺寸均可）。日志 `presenter ready size=…`、`present frames=… size=WxH canvas=800x600 red=… blue=… bright=… total=…`（首帧与红/蓝存在性/尺寸变化时记一行）。
+- **输入路由**：`CursorMoved` → `session.layout()` 命中窗格 + `PaneTransform::window_to_device`（三段式坐标 S1）→ `InputEvent::MouseMove`（离开旧窗格补 `MouseLeftViewport`）；`MouseInput` → 按下时 `ShellSession::focus(pane)`（同步各 WebView `set_focused`）+ `MouseButton Down/Up`；`MouseWheel` → `WheelEvent`（`LineDelta×76`/`DeltaLine` 或 `PixelDelta`）；Normal 模式键盘先走应用 chord（`Ctrl+L`/`Ctrl+Shift+*`/`Alt+*`），其余把 winit `Key` 映射为 servo `Key`/`Code`/`Modifiers` 发 `Keyboard Down/Up` 给聚焦 WebView；IME `Commit`/`Disabled` → `InputEvent::Ime`（窗口 `set_ime_allowed(true)`）。
+- **文字 UI**：新增 `ab_glyph 0.2`（已在 lockfile 中，离线可用）+ 系统字体（Windows `consola.ttf`/`segoeui.ttf`/`arial.ttf`/`msyh.ttc`，Linux `DejaVuSans.ttf`/`NotoSansCJK`，可用 `SHELL_LAUNCH_FONT` 覆盖）；`UiFonts::draw_text` 把字形轮廓光栅化并 alpha 混合进 800×600 合成缓冲。顶部 18px 模式色条上绘制真实文字：Normal 显示 `NORMAL <url>`，Address/Find/Palette 显示输入框文本与提示，右侧 HUD `panes=… views=… frames=… focused=…`；命令面板展开 8 条结果（选中高亮）。
+- **查找高亮**：`FIND_JS` 把当前命中文本节点用 `<mark id="__shellFindMark" style="background:#ffe600;color:#111">` 包裹（页面内真实高亮，下一次查找先还原旧 mark 再包裹新命中），`scrollIntoView({block:'center'})`；第二次求值读取 mark 的 `getBoundingClientRect()` 与 `scrollY`，日志 `find query="…" count=N index=K scrollY=Y rect=(x,y,w,h)`；CPU 叠加层再按 pane 偏移画半透明黄框。
+- **Handoff Dock 自绘**：Dock 窗口同样接 `WindowPresenter::new(&dock_window, 360, 120)`，`draw_dock_canvas` 画深色背景 + 橙色左/顶条 + `HANDOFF DOCK` / `session: …` / 原因 / `[Enter] release auto-release Nms`；Dock 窗口 Enter 立即释放、Esc 走 `escape_to_external` 并释放；日志 `dock presenter ready size=… canvas=360x120`、`dock present size=360x120 canvas=360x120 highlight_pixels=2651 total_pixels=43200 bright=148`。
+
+**WSL2 Xvfb 回归（普通模式 + MCP 模式各跑一次，均 `LAUNCH_REGRESSION_EXIT=0`）关键日志**：
+
+```text
+[shell-launch] presenter ready size=800x600 canvas=800x600
+[shell-launch] present frames=1 size=800x600 canvas=800x600 red=0 blue=0 bright=466096 total=480000
+[shell-launch] mouse wheel dy=-76 mode=DeltaLine pane=1 x=400 y=300
+[shell-launch] page title="Scroll:76"
+[shell-launch] mouse button=Primary action=Down pane=1 x=80 y=55
+[shell-launch] page title="Typed:abc"
+[shell-launch] find query="needle-item" count=3 index=0 scrollY=0 rect=(56,20,96,19)
+[shell-launch] find query="needle-item" count=3 index=1 scrollY=949 rect=(82,290,96,19)
+[shell-launch] composite views=2 panes=2 composited=2 pixels=480000 non_blank=480000 red=237428 blue=237286
+[shell-launch] present frames=… size=800x600 canvas=800x600 red=237428 blue=237286 bright=… total=480000
+[shell-launch] frames=… panes=2 views=2 focused=1 … find=needle-item=3 … present=… exit=0
+[shell-launch] dock presenter ready size=360x120 canvas=360x120
+[shell-launch] dock present size=360x120 canvas=360x120 highlight_pixels=2651 total_pixels=43200 bright=148 red=0 blue=0
+```
+
+**Windows 原生**：`example.com` → `presenter ready` + `present frames=1 size=800x600 canvas=800x600 bright=466188 total=480000`、`frames=1980 … complete=true title="Example Domain" present=204 exit=0`；红/蓝两窗格工作区 → `present frames=4 size=800x600 canvas=800x600 red=232800 blue=232800 bright=1067 total=480000`、`frames=2720 … panes=2 views=2 red=240000 blue=240000 present=276 exit=0`；窗口实拍见 `screenshots/03-shell-launch-windows-multipane.png`（左红右蓝两个窗格 + 顶栏 `NORMAL data:…` 文字 + 右侧 HUD `panes=2 views=2 frames=1130 focused=1`）。
+
+**仍未做**：多窗格仍是每窗格独立 WebView + CPU 拼接回读（未做跨上下文 GPU 零拷贝合成/共享纹理）；窗口 `Resized` 只缩放画布（未按新尺寸重排平铺比例）；无标签页/书签/历史 UI；输入法只接了 Commit/Disabled（未接预编辑文本与候选框定位，自动化回归未覆盖 IME）；鼠标拖选文本/右键菜单/权限条未接；Windows 侧输入未自动化验证（Xvfb 回归覆盖）。
+
 ## 5. 风险
 
-- **渲染接线**：`HeadlessTileContext` + `RenderingContext` 在离屏合成面渲染页面并回读；多窗格为**每窗格独立 WebView + CPU 拼接回读**（非 GPU 跨上下文 blit，`present()` 为空操作），每窗格各自持有 surfman 上下文与 Servo 进程内渲染线程，窗格数增长时内存/上下文开销线性增加（恢复 3 窗格约 900MB+）。
-- **文字 UI**：顶栏用色条表示模式，输入内容显示在窗口标题与 stdout 日志，未做字形栅格化（无字体渲染器）；页内查找已做 `Selection` 选中 + `scrollIntoView` 滚动定位，但高亮为浏览器原生选区而非自绘高亮层。
+- **渲染接线**：`HeadlessTileContext` + `RenderingContext` 在离屏合成面渲染页面并回读；多窗格为**每窗格独立 WebView + CPU 拼接回读**（非 GPU 跨上下文 blit，`present()` 为空操作），主窗口经 `WindowPresenter`（widget surface + 纹理 blit）真正上屏；每窗格各自持有 surfman 上下文与 Servo 进程内渲染线程，窗格数增长时内存/上下文开销线性增加（恢复 3 窗格约 900MB+）。
+- **文字 UI**：顶栏/查找/面板/Dock 已用 `ab_glyph` + 系统字体渲染真实文字；中文依赖系统 CJK 字体（Windows `msyh.ttc`、Linux NotoSansCJK，缺失时回退 `?`）；输入框只做单行、无光标闪烁/选区编辑。
 - **输入法**：`Ctrl+L` 地址栏先只接受 ASCII 键盘输入；IME 走 `shell-ime` 的既有状态机（M2 之后再接）。
 - **构建成本**：新 tool 会新增一份 winit/surfman 编译；WSL 复用 `/root/g0c/target-linux` 与 `/root/g0c/servo` 补丁源（`CARGO_TARGET_DIR=/root/g0c/target-linux cargo build --offline --config 'patch.crates-io.servo.path="/root/g0c/servo/components/servo"'`）。Windows 原生（M5）已打通：源码在 `D:/capy-build/g0-fork/servo`（v0.9.0 tarball + 全套 gate 补丁，与 WSL fork 一致），构建脚本 `C:\tmp\build-shell-launch-win.ps1`（vcvars64 + `CARGO_TARGET_DIR=D:/capy-build/servo-target` + `MOZJS_ARCHIVE=D:/capy-build/mozjs-archive/libmozjs-x86_64-pc-windows-msvc.tar.gz`），源码副本 `D:/capy-build/hs-win`（避开中文路径）；增量编译 shell-launch 约 10–20s，依赖/补丁变更时全量约 15–20 分钟。
-- **Windows 窗口尺寸**：离屏合成画布固定 800×600，窗口用 `PhysicalSize::new(800, 600)` 创建，忽略 `WindowEvent::Resized`（winit 窗口当前只是事件/标题载体，像素经合成缓冲回读而非直接 blit 到窗口；surfman WGL 的 `resize_bound_surface` 在 DPI 缩放下不会同步实际帧缓冲）。
+- **窗口尺寸与 DPI**：逻辑合成画布固定 800×600，窗口用 `PhysicalSize::new(800, 600)` 创建；`WindowEvent::Resized` 交给 `WindowPresenter::resize`（surfman `resize_bound_surface`）同步窗口物理尺寸，`glBlitFramebuffer` 把 800×600 画布缩放到窗口物理尺寸（Windows 1.5× DPI 实测 `present size=800x600`，早期 WGL Generic surface resize 不同步的半屏问题已因改用 widget surface + 固定画布 blit 而消失）。窗口缩放不会重排平铺比例（仍按 800×600 逻辑坐标布局）。

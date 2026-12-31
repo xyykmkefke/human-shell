@@ -93,12 +93,12 @@ shell-launch [url] [OPTIONS]
 
 ### Linux（WSL2 / Ubuntu 24.04）
 
-依赖 servo fork 补丁源（`servo-core` 的 v0.9.0 + 补丁链，含 `0006` select 修复）：
+依赖 servo fork 补丁源（`servo-core` 的 v0.9.0 + 补丁链，含 `0006` select 修复与 `0007` 管线退出后 GC 回收）：
 
 ```bash
 # 1) servo fork 源（也可用 servo-core/fork/build-servoshell-linux.sh 的 clone 逻辑）
 git clone --depth 1 --branch v0.9.0 https://github.com/servo/servo.git /root/g0c/servo
-# … 按 servo-core/fork/README.md 顺序应用 0001–0006 / gate 补丁 …
+# … 按 servo-core/fork/README.md 顺序应用 0001–0007 / gate 补丁 …
 
 # 2) 构建（离线增量）
 export CARGO_PROFILE_DEV_DEBUG=0

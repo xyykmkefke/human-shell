@@ -37,9 +37,11 @@ fi
 PAGE_DIR="$(mktemp -d)"
 cat > "$PAGE_DIR/index.html" <<'HTML'
 <!doctype html><html><head><title>Shell Launch Regression</title>
-<style>body{margin:0;font-family:sans-serif}div.blk{height:1200px}p{margin:20px}#q{position:fixed;top:40px;left:20px;width:220px;height:30px;font-size:16px;z-index:10}</style></head>
+<style>body{margin:0;font-family:sans-serif}div.blk{height:1200px}p{margin:20px}#q{position:fixed;top:40px;left:20px;width:240px;height:30px;font-size:16px;z-index:10}#sel{position:fixed;top:100px;left:0;font-size:32px;z-index:10}#link{position:fixed;top:170px;left:20px;font-size:24px;z-index:10}</style></head>
 <body>
 <input id="q" oninput="document.title='Typed:'+this.value">
+<div id="sel">select-me-text more words</div>
+<a id="link" href="red.html">go red</a>
 <div class="blk"><p>first needle-item here</p></div>
 <div class="blk"><p>second needle-item here</p></div>
 <div class="blk"><p>third needle-item here</p></div>
@@ -69,7 +71,7 @@ export DISPLAY="$DISPLAY_NUM"
 unset WAYLAND_DISPLAY
 
 rm -f "$WS" "$LOG" "$LOG2" "$LOG3"
-ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 22 --workspace "$WS")
+ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 34 --workspace "$WS")
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then
   ARGS+=(--mcp "$SHELL_LAUNCH_MCP" --bridge "${SHELL_LAUNCH_BRIDGE:-/root/g3/bin/servo-bridge}" --spool "${SHELL_LAUNCH_SPOOL:-/tmp/shell-launch-spool}")
 fi
@@ -95,6 +97,14 @@ fi
 xdotool windowfocus --sync "$WID" 2>/dev/null || true
 sleep 1.0
 
+# 点击页面链接 → 导航到 red.html；Alt+Left 回到 index.html
+xdotool mousemove --window "$WID" 40 185
+sleep 0.1
+xdotool click 1
+sleep 1.2
+xdotool key alt+Left
+sleep 1.0
+
 # 鼠标滚轮 → 页面滚动（onscroll 把 scrollY 写进 title）
 xdotool mousemove --window "$WID" 400 300
 sleep 0.2
@@ -110,6 +120,34 @@ xdotool click 1
 sleep 0.4
 xdotool type --delay 40 "abc"
 sleep 0.8
+
+# 拖选文本 → Ctrl+C 复制 → 点击输入框 Ctrl+V 粘贴（系统剪贴板 + 拖选）
+xdotool mousemove --window "$WID" 30 115
+sleep 0.1
+xdotool mousedown 1
+sleep 0.1
+for x in 60 100 150 200 260 300; do
+  xdotool mousemove --window "$WID" "$x" 115
+  sleep 0.06
+done
+xdotool mouseup 1
+sleep 0.4
+xdotool key ctrl+c
+sleep 0.5
+xdotool mousemove --window "$WID" 100 55
+sleep 0.1
+xdotool click 1
+sleep 0.4
+xdotool key ctrl+v
+sleep 0.6
+
+# 右键菜单（Servo ContextMenu → 自绘菜单；Esc 关闭）
+xdotool mousemove --window "$WID" 400 300
+sleep 0.1
+xdotool click 3
+sleep 0.8
+xdotool key Escape
+sleep 0.5
 
 # 点击页面空白处让 input 失焦，再进入查找
 xdotool mousemove --window "$WID" 500 400
@@ -258,6 +296,14 @@ check_re 'page title="Scroll:[1-9][0-9]*"'
 check "mouse wheel dy=-76 mode=DeltaLine pane=1"
 check "mouse button=Primary action=Down pane=1 x=80 y=55"
 check "page title=\"Typed:abc\""
+check "ime control pane=1 type=Text position=(20,40,246,34)"
+check "ime cursor area x=20 y=40 w=246 h=34"
+check "clipboard set text_len=15"
+check "clipboard get text_len=15"
+check "page title=\"Typed:abclect-me-text mo\""
+check_re 'context menu open pane=1 items=7 labels=\["Cut", "Copy", "Paste", "Select All", "Back", "Forward", "Reload"\]'
+check "context menu dismiss pane=1"
+check "page title=\"Red Pane\""
 check "address open"
 check 'find query="needle-item" count=3 index=0'
 check 'find query="needle-item" count=3 index=1'

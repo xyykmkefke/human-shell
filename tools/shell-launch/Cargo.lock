@@ -6834,6 +6834,7 @@ name = "shell-launch"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "arboard",
  "dpi",
  "euclid",
  "gleam",

@@ -16,7 +16,7 @@ use std::net::TcpListener;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -26,10 +26,11 @@ use euclid::Scale;
 use gleam::gl;
 use serde_json::{json, Value};
 use servo::{
-    Code, DevicePoint, ImeEvent, InputEvent, KeyState, KeyboardEvent, Location, Modifiers,
-    MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext,
-    ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent,
-    WheelMode,
+    ClipboardDelegate, Code, CompositionEvent, CompositionState, ContextMenu, ContextMenuAction,
+    ContextMenuItem, DevicePoint, EmbedderControl, EmbedderControlId, ImeEvent, InputEvent,
+    KeyState, KeyboardEvent, Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
+    MouseMoveEvent, RenderingContext, ServoBuilder, StringRequest, WebView, WebViewBuilder,
+    WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use shell_app::{Action, Keymap, ShellSession};
 use shell_compositor::SurfaceSpec;
@@ -42,7 +43,7 @@ use surfman::{
 use url::Url;
 use webrender_api::units::{DeviceIntPoint, DeviceIntRect};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{
     ElementState, Ime, KeyEvent, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent,
 };
@@ -347,11 +348,77 @@ impl servo::EventLoopWaker for WinitWaker {
     }
 }
 
+struct ShellClipboard {
+    fallback: Mutex<String>,
+}
+
+impl ShellClipboard {
+    fn new() -> Self {
+        Self {
+            fallback: Mutex::new(String::new()),
+        }
+    }
+    fn read_text(&self) -> String {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(text) = cb.get_text() {
+                if let Ok(mut f) = self.fallback.lock() {
+                    *f = text.clone();
+                }
+                return text;
+            }
+        }
+        self.fallback.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+    fn write_text(&self, text: &str) {
+        if let Ok(mut f) = self.fallback.lock() {
+            *f = text.to_string();
+        }
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(text.to_string());
+        }
+    }
+    fn clear_text(&self) {
+        if let Ok(mut f) = self.fallback.lock() {
+            f.clear();
+        }
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.clear();
+        }
+    }
+}
+
+impl ClipboardDelegate for ShellClipboard {
+    fn clear(&self, _webview: WebView) {
+        self.clear_text();
+        log("clipboard clear");
+    }
+    fn get_text(&self, _webview: WebView, request: StringRequest) {
+        let text = self.read_text();
+        log(&format!("clipboard get text_len={}", text.chars().count()));
+        request.success(text);
+    }
+    fn set_text(&self, _webview: WebView, new_contents: String) {
+        log(&format!(
+            "clipboard set text_len={}",
+            new_contents.chars().count()
+        ));
+        self.write_text(&new_contents);
+    }
+}
+
+struct PaneControls {
+    ime_id: Option<EmbedderControlId>,
+    ime_area: Option<(i32, i32, i32, i32)>,
+    menu: Option<ContextMenu>,
+}
+
 struct LaunchDelegate {
+    pane: PaneId,
     frames: Cell<u32>,
     dirty: Cell<bool>,
     complete: Cell<bool>,
     saw_progress: Cell<bool>,
+    controls: Rc<RefCell<PaneControls>>,
 }
 
 impl WebViewDelegate for LaunchDelegate {
@@ -365,6 +432,57 @@ impl WebViewDelegate for LaunchDelegate {
         } else {
             self.saw_progress.set(true);
         }
+    }
+    fn show_embedder_control(&self, _: WebView, control: EmbedderControl) {
+        match control {
+            EmbedderControl::InputMethod(ime) => {
+                let pos = ime.position();
+                let area = (pos.min.x, pos.min.y, pos.width(), pos.height());
+                log(&format!(
+                    "ime control pane={} type={:?} position=({},{},{},{}) insertion={:?} text_len={} multiline={}",
+                    self.pane.0,
+                    ime.input_method_type(),
+                    area.0,
+                    area.1,
+                    area.2,
+                    area.3,
+                    ime.insertion_point(),
+                    ime.text().chars().count(),
+                    ime.multiline()
+                ));
+                let mut c = self.controls.borrow_mut();
+                c.ime_id = Some(ime.id());
+                c.ime_area = Some(area);
+            }
+            EmbedderControl::ContextMenu(menu) => {
+                let pos = menu.position();
+                log(&format!(
+                    "context menu request pane={} position=({},{},{},{}) items={}",
+                    self.pane.0,
+                    pos.min.x,
+                    pos.min.y,
+                    pos.width(),
+                    pos.height(),
+                    menu.items().len()
+                ));
+                self.controls.borrow_mut().menu = Some(menu);
+            }
+            _ => {
+                log(&format!("embedder control ignored pane={}", self.pane.0));
+            }
+        }
+    }
+    fn hide_embedder_control(&self, _: WebView, control_id: EmbedderControlId) {
+        let mut c = self.controls.borrow_mut();
+        if c.ime_id == Some(control_id) {
+            c.ime_id = None;
+            c.ime_area = None;
+            log(&format!("ime control hidden pane={}", self.pane.0));
+        }
+        log(&format!(
+            "embedder control hidden pane={} id={:?}",
+            self.pane.0, control_id
+        ));
     }
 }
 
@@ -1131,6 +1249,20 @@ fn draw_dock_canvas(
     );
 }
 
+fn ime_composition(prev: &str, next: &str) -> Option<(CompositionState, String)> {
+    if next.is_empty() {
+        if prev.is_empty() {
+            None
+        } else {
+            Some((CompositionState::End, String::new()))
+        }
+    } else if prev.is_empty() {
+        Some((CompositionState::Start, next.to_string()))
+    } else {
+        Some((CompositionState::Update, next.to_string()))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
@@ -1140,6 +1272,22 @@ enum InputMode {
     Address(String),
     Find(String),
     Palette,
+}
+
+#[derive(Clone)]
+struct MenuEntry {
+    label: String,
+    action: ContextMenuAction,
+    enabled: bool,
+}
+
+struct ContextMenuState {
+    pane: PaneId,
+    x: i32,
+    y: i32,
+    items: Vec<MenuEntry>,
+    selected: usize,
+    menu: Option<ContextMenu>,
 }
 
 struct App {
@@ -1191,6 +1339,10 @@ struct App {
     proxy: EventLoopProxy<ShellUserEvent>,
     ui_dirty: bool,
     last_status: String,
+    clipboard: Rc<ShellClipboard>,
+    ime_preedit: String,
+    ime_area_last: Option<(i32, i32, i32, i32)>,
+    context_menu: Option<ContextMenuState>,
 }
 
 impl App {
@@ -1294,6 +1446,10 @@ impl App {
             proxy,
             ui_dirty: false,
             last_status: String::new(),
+            clipboard: Rc::new(ShellClipboard::new()),
+            ime_preedit: String::new(),
+            ime_area_last: None,
+            context_menu: None,
         }
     }
 
@@ -1382,17 +1538,25 @@ impl App {
                 return;
             }
         };
+        let controls = Rc::new(RefCell::new(PaneControls {
+            ime_id: None,
+            ime_area: None,
+            menu: None,
+        }));
         let delegate = Rc::new(LaunchDelegate {
+            pane,
             frames: Cell::new(0),
             dirty: Cell::new(false),
             complete: Cell::new(false),
             saw_progress: Cell::new(false),
+            controls,
         });
         let rc: Rc<dyn RenderingContext> = context.clone();
         let webview = WebViewBuilder::new(servo, rc)
             .url(url.clone())
             .hidpi_scale_factor(Scale::new(1.0))
             .delegate(delegate.clone())
+            .clipboard_delegate(self.clipboard.clone())
             .build();
         log(&format!(
             "view created pane={} url={} size={}x{}",
@@ -1809,9 +1973,66 @@ impl App {
 
     fn on_key(&mut self, key: Key, repeat: bool) {
         self.ui_dirty = true;
+        if matches!(self.mode, InputMode::Normal) && self.context_menu.is_some() {
+            match &key {
+                Key::Named(NamedKey::ArrowDown) => {
+                    if let Some(m) = self.context_menu.as_mut() {
+                        if !m.items.is_empty() {
+                            m.selected = (m.selected + 1) % m.items.len();
+                        }
+                    }
+                    return;
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    if let Some(m) = self.context_menu.as_mut() {
+                        if !m.items.is_empty() {
+                            m.selected = (m.selected + m.items.len() - 1) % m.items.len();
+                        }
+                    }
+                    return;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let entry = self
+                        .context_menu
+                        .as_ref()
+                        .and_then(|m| m.items.get(m.selected))
+                        .cloned();
+                    match entry {
+                        Some(e) if e.enabled => self.resolve_context_menu(Some(e.action)),
+                        Some(_) => {}
+                        None => self.resolve_context_menu(None),
+                    }
+                    return;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.resolve_context_menu(None);
+                    return;
+                }
+                _ => {
+                    self.resolve_context_menu(None);
+                }
+            }
+        }
         if !matches!(self.mode, InputMode::Normal) {
             if self.modifiers.control_key() || self.modifiers.alt_key() {
                 if let Some(chord) = self.chord(&key) {
+                    if chord == "Ctrl+V" {
+                        let text = self.clipboard.read_text();
+                        log(&format!(
+                            "ui clipboard paste text_len={}",
+                            text.chars().count()
+                        ));
+                        self.insert_ui_text(&text);
+                        return;
+                    }
+                    if chord == "Ctrl+C" {
+                        self.ui_text_copy(false);
+                        return;
+                    }
+                    if chord == "Ctrl+X" {
+                        self.ui_text_copy(true);
+                        return;
+                    }
                     if chord == "Ctrl+L" {
                         self.session.find_open = false;
                         self.session.palette_open = false;
@@ -2067,6 +2288,41 @@ impl App {
     }
 
     fn handle_mouse_button(&mut self, state: ElementState, button: WinitMouseButton) {
+        if self.context_menu.is_some() {
+            if state == ElementState::Pressed {
+                if button == WinitMouseButton::Left {
+                    if let Some(pos) = self.cursor {
+                        let (cx, cy) = self.canvas_coords(pos.0, pos.1);
+                        let rects = self.context_menu_rects();
+                        let hit = rects.iter().position(|&(x, y, w, h)| {
+                            cx >= x as f64
+                                && cx < (x + w) as f64
+                                && cy >= y as f64
+                                && cy < (y + h) as f64
+                        });
+                        match hit {
+                            Some(i) => {
+                                let entry = self
+                                    .context_menu
+                                    .as_ref()
+                                    .and_then(|m| m.items.get(i))
+                                    .cloned();
+                                if let Some(e) = entry {
+                                    if e.enabled {
+                                        self.resolve_context_menu(Some(e.action));
+                                    }
+                                }
+                            }
+                            None => self.resolve_context_menu(None),
+                        }
+                    }
+                } else {
+                    self.resolve_context_menu(None);
+                }
+            }
+            self.ui_dirty = true;
+            return;
+        }
         let Some(pos) = self.cursor else {
             return;
         };
@@ -2142,20 +2398,255 @@ impl App {
     fn handle_ime(&mut self, ime: Ime) {
         self.ui_dirty = true;
         let focused = self.focused_pane();
-        let Some(view) = self.views.iter().find(|v| v.pane == focused) else {
-            return;
-        };
         match ime {
+            Ime::Preedit(text, cursor) => match self.mode {
+                InputMode::Normal => {
+                    if let Some((state, data)) = ime_composition(&self.ime_preedit, &text) {
+                        if let Some(view) = self.views.iter().find(|v| v.pane == focused) {
+                            view.webview.notify_input_event(InputEvent::Ime(
+                                ImeEvent::Composition(CompositionEvent { state, data }),
+                            ));
+                        }
+                        log(&format!(
+                            "ime preedit state={state:?} text={text:?} cursor={cursor:?} pane={}",
+                            focused.0
+                        ));
+                    }
+                    self.ime_preedit = text;
+                }
+                _ => {
+                    self.ime_preedit = text;
+                    log(&format!(
+                        "ime preedit ui text={:?} cursor={cursor:?}",
+                        self.ime_preedit
+                    ));
+                }
+            },
             Ime::Commit(text) => {
-                log(&format!("ime commit text={text:?} pane={}", focused.0));
-                view.webview
-                    .notify_input_event(InputEvent::Ime(ImeEvent::Commit(text)));
+                if matches!(self.mode, InputMode::Normal) {
+                    if let Some(view) = self.views.iter().find(|v| v.pane == focused) {
+                        view.webview
+                            .notify_input_event(InputEvent::Ime(ImeEvent::Commit(text.clone())));
+                    }
+                    log(&format!("ime commit text={text:?} pane={}", focused.0));
+                } else {
+                    let mode_name = match &self.mode {
+                        InputMode::Address(_) => "address",
+                        InputMode::Find(_) => "find",
+                        InputMode::Palette => "palette",
+                        InputMode::Normal => "normal",
+                    };
+                    log(&format!("ime commit ui mode={mode_name} text={text:?}"));
+                    self.insert_ui_text(&text);
+                }
+                self.ime_preedit.clear();
             }
+            Ime::Enabled => log("ime enabled"),
             Ime::Disabled => {
-                view.webview
-                    .notify_input_event(InputEvent::Ime(ImeEvent::Dismissed));
+                if let Some(view) = self.views.iter().find(|v| v.pane == focused) {
+                    view.webview
+                        .notify_input_event(InputEvent::Ime(ImeEvent::Dismissed));
+                }
+                self.ime_preedit.clear();
+                log("ime disabled");
             }
-            _ => {}
+        }
+    }
+
+    fn insert_ui_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match &mut self.mode {
+            InputMode::Address(q) => q.push_str(text),
+            InputMode::Find(q) => q.push_str(text),
+            InputMode::Palette => {
+                let mut q = self.session.palette.query().to_string();
+                q.push_str(text);
+                self.session.palette.set_query(&q);
+            }
+            InputMode::Normal => return,
+        }
+        self.ui_dirty = true;
+        self.refresh_title();
+    }
+
+    fn ui_text_copy(&mut self, cut: bool) {
+        let text = match &mut self.mode {
+            InputMode::Address(q) => {
+                let t = q.clone();
+                if cut {
+                    q.clear();
+                }
+                t
+            }
+            InputMode::Find(q) => {
+                let t = q.clone();
+                if cut {
+                    q.clear();
+                }
+                t
+            }
+            InputMode::Palette => {
+                let t = self.session.palette.query().to_string();
+                if cut {
+                    self.session.palette.set_query("");
+                }
+                t
+            }
+            InputMode::Normal => return,
+        };
+        self.clipboard.write_text(&text);
+        log(&format!(
+            "ui clipboard {} text_len={}",
+            if cut { "cut" } else { "copy" },
+            text.chars().count()
+        ));
+        self.ui_dirty = true;
+        self.refresh_title();
+    }
+
+    fn resolve_context_menu(&mut self, choice: Option<ContextMenuAction>) {
+        if let Some(state) = self.context_menu.take() {
+            if let Some(menu) = state.menu {
+                match choice {
+                    Some(action) => {
+                        log(&format!(
+                            "context menu select pane={} action={action:?}",
+                            state.pane.0
+                        ));
+                        menu.select(action);
+                    }
+                    None => {
+                        log(&format!("context menu dismiss pane={}", state.pane.0));
+                        menu.dismiss();
+                    }
+                }
+            }
+            self.ui_dirty = true;
+        }
+    }
+
+    fn context_menu_rects(&self) -> Vec<(i32, i32, i32, i32)> {
+        let Some(menu) = &self.context_menu else {
+            return Vec::new();
+        };
+        let s = self.ui_scale as f32;
+        let w = (220.0 * s) as i32;
+        let row_h = (22.0 * s) as i32;
+        let total_h = row_h * menu.items.len() as i32;
+        let x = menu.x.clamp(0, (self.canvas_w as i32 - w).max(0));
+        let y = menu.y.clamp(0, (self.canvas_h as i32 - total_h).max(0));
+        (0..menu.items.len())
+            .map(|i| (x, y + row_h * i as i32, w, row_h))
+            .collect()
+    }
+
+    fn sync_controls(&mut self, focused: PaneId) {
+        let mut found = None;
+        for view in &self.views {
+            if let Some(menu) = view.delegate.controls.borrow_mut().menu.take() {
+                found = Some((view.pane, menu));
+                break;
+            }
+        }
+        if let Some((pane, menu)) = found {
+            if self.context_menu.is_some() {
+                self.resolve_context_menu(None);
+            }
+            let items: Vec<MenuEntry> = menu
+                .items()
+                .iter()
+                .filter_map(|item| match item {
+                    ContextMenuItem::Item {
+                        label,
+                        action,
+                        enabled,
+                    } => Some(MenuEntry {
+                        label: label.clone(),
+                        action: *action,
+                        enabled: *enabled,
+                    }),
+                    ContextMenuItem::Separator => None,
+                })
+                .collect();
+            let labels: Vec<&str> = items.iter().map(|e| e.label.as_str()).collect();
+            let pane_rect = self
+                .session
+                .layout()
+                .into_iter()
+                .find(|(p, _)| *p == pane)
+                .map(|(_, r)| r);
+            let pos = menu.position();
+            let (mut x, mut y) = (0, 0);
+            if let Some(rect) = pane_rect {
+                x = rect.x.round() as i32 + pos.min.x;
+                y = rect.y.round() as i32 + pos.min.y;
+            }
+            let selected = items.iter().position(|e| e.enabled).unwrap_or(0);
+            log(&format!(
+                "context menu open pane={} items={} labels={:?} x={x} y={y}",
+                pane.0,
+                items.len(),
+                labels
+            ));
+            self.context_menu = Some(ContextMenuState {
+                pane,
+                x,
+                y,
+                items,
+                selected,
+                menu: Some(menu),
+            });
+            self.ui_dirty = true;
+        }
+        let s = self.ui_scale as f32;
+        let desired = match &self.mode {
+            InputMode::Normal => {
+                let area = self
+                    .views
+                    .iter()
+                    .find(|v| v.pane == focused)
+                    .and_then(|v| v.delegate.controls.borrow().ime_area);
+                area.map(|(ax, ay, aw, ah)| {
+                    let rect = self
+                        .session
+                        .layout()
+                        .into_iter()
+                        .find(|(p, _)| *p == focused)
+                        .map(|(_, r)| r);
+                    let (ox, oy) = rect
+                        .map(|r| (r.x.round() as i32, r.y.round() as i32))
+                        .unwrap_or((0, 0));
+                    (ox + ax, oy + ay, aw, ah)
+                })
+            }
+            _ => Some((
+                (8.0 * s) as i32,
+                (6.0 * s) as i32,
+                (400.0 * s) as i32,
+                (20.0 * s) as i32,
+            )),
+        };
+        if desired != self.ime_area_last {
+            if let Some(w) = &self.window {
+                match desired {
+                    Some((x, y, wd, ht)) => {
+                        w.set_ime_cursor_area(
+                            PhysicalPosition::new(x, y),
+                            PhysicalSize::new(wd.max(1) as u32, ht.max(1) as u32),
+                        );
+                        log(&format!(
+                            "ime cursor area x={x} y={y} w={} h={}",
+                            wd.max(1),
+                            ht.max(1)
+                        ));
+                    }
+                    None => log("ime cursor area cleared"),
+                }
+            }
+            self.ime_area_last = desired;
+            self.ui_dirty = true;
         }
     }
 
@@ -2414,11 +2905,16 @@ impl App {
             bar_h,
             (mr, mg, mb, 240),
         );
+        let pre = if self.ime_preedit.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", self.ime_preedit)
+        };
         let bar_text = match &self.mode {
             InputMode::Normal => format!("NORMAL  {}", self.current_url),
-            InputMode::Address(q) => format!("ADDR: {q}_   (Enter open  Esc cancel)"),
+            InputMode::Address(q) => format!("ADDR: {q}{pre}_   (Enter open  Esc cancel)"),
             InputMode::Find(q) => format!(
-                "FIND: {q}_  {}/{}  (Enter next  Esc close)",
+                "FIND: {q}{pre}_  {}/{}  (Enter next  Esc close)",
                 if self.find_ui.1 > 0 {
                     self.find_ui.0 + 1
                 } else {
@@ -2427,7 +2923,7 @@ impl App {
                 self.find_ui.1
             ),
             InputMode::Palette => format!(
-                "PALETTE: {}  (Up/Down  Enter run  Esc cancel)",
+                "PALETTE: {}{pre}  (Up/Down  Enter run  Esc cancel)",
                 self.session.palette.query()
             ),
         };
@@ -2535,6 +3031,60 @@ impl App {
                     },
                 );
                 y += row_h + 1;
+            }
+        }
+        let menu_rects = self.context_menu_rects();
+        if let Some(menu) = &self.context_menu {
+            if let Some(&(x, y, w, h)) = menu_rects.first() {
+                let total_h = h * menu_rects.len() as i32;
+                fill_rect(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    x - 1,
+                    y - 1,
+                    w + 2,
+                    total_h + 2,
+                    (80, 90, 120, 240),
+                );
+            }
+            for (i, entry) in menu.items.iter().enumerate() {
+                let Some(&(x, y, w, h)) = menu_rects.get(i) else {
+                    continue;
+                };
+                let selected = i == menu.selected;
+                fill_rect(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    x,
+                    y,
+                    w,
+                    h,
+                    if selected {
+                        (60, 70, 110, 245)
+                    } else {
+                        (24, 26, 34, 235)
+                    },
+                );
+                let line = format!("{}{}", if selected { "> " } else { "  " }, entry.label);
+                let color = if !entry.enabled {
+                    (120, 125, 135, 255)
+                } else if selected {
+                    (255, 230, 160, 255)
+                } else {
+                    (230, 235, 245, 255)
+                };
+                fonts.draw_text(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    x as f32 + 4.0 * s,
+                    y as f32 + 3.0 * s,
+                    &line,
+                    12.0 * s,
+                    color,
+                );
             }
         }
     }
@@ -2713,6 +3263,7 @@ impl App {
                 }
             }
         }
+        self.sync_controls(focused);
         if let Some(url) = self
             .views
             .iter()
@@ -3010,5 +3561,44 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::from(app.exit_code as u8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_composition_state_machine() {
+        assert_eq!(ime_composition("", ""), None);
+        assert_eq!(
+            ime_composition("", "ni"),
+            Some((CompositionState::Start, "ni".to_string()))
+        );
+        assert_eq!(
+            ime_composition("ni", "nih"),
+            Some((CompositionState::Update, "nih".to_string()))
+        );
+        assert_eq!(
+            ime_composition("nih", ""),
+            Some((CompositionState::End, String::new()))
+        );
+    }
+
+    #[test]
+    fn normalize_url_rules() {
+        assert_eq!(
+            normalize_url("example.com").unwrap().as_str(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            normalize_url("127.0.0.1:8080/x").unwrap().as_str(),
+            "http://127.0.0.1:8080/x"
+        );
+        assert_eq!(
+            normalize_url("https://example.com/a").unwrap().as_str(),
+            "https://example.com/a"
+        );
+        assert!(normalize_url("   ").is_none());
     }
 }

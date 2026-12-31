@@ -11,7 +11,7 @@ human-shell · 去标签化零拷贝原生桌面工作台与宿主外壳（项�
 ### CI
 
 - 新增 `windows-tests.yml`（Windows `cargo test --workspace --locked`）与 `audit.yml`（`cargo audit`）；首次运行均 success。
-- 新增 `coverage.yml`（`cargo llvm-cov --workspace --locked`，上传 `lcov.info`）与 `release.yml`（tag `v*` 构建 `winit-smoke.exe` 并挂到 GitHub Release）。
+- 新增 `coverage.yml`（`cargo llvm-cov --workspace --locked --lcov --fail-under-lines 90`，上传 `lcov.info`；行覆盖 **96.1%（2751/2864）**，run 52900973523 success）与 `release.yml`（tag `v*` 构建 `winit-smoke.exe` 并挂到 GitHub Release；dispatch run 52900607489 success）。
 
 ### Docs
 

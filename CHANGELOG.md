@@ -40,6 +40,7 @@ human-shell · 去标签化零拷贝原生桌面工作台与宿主外壳（项�
 
 - 新增 `windows-tests.yml`（Windows `cargo test --workspace --locked`）与 `audit.yml`（`cargo audit`）；首次运行均 success。
 - 新增 `coverage.yml`（`cargo llvm-cov --workspace --locked --lcov --fail-under-lines 90`，上传 `lcov.info`；行覆盖 **96.1%（2751/2864）**，run 52900973523 success）与 `release.yml`（tag `v*` 构建 `winit-smoke.exe` 并挂到 GitHub Release；dispatch run 52900607489 success）。
+- **tag 触发的 Release（`v1.3.1`）**：`release.yml run 52947979038 success，自动创建 Release 并上传 `human-shell-x86_64-pc-windows-msvc.zip`（489887 B）；随后经 API 上传 `shell-launch.exe`（188207616 B，Windows x86_64 单文件，仅依赖系统 DLL + VC++ 运行库 `MSVCP140`/`VCRUNTIME140`）并验证资产下载（HTTP 206，`MZ` 头）；Release notes 替换为策划文案（`C:/tmp/rel-hs-131.md`）；根仓 `v3.7.1`（`8ca53c7`）tag 与 Release 已创建（`C:/tmp/rel-root-371.md`）。
 
 ### Docs
 

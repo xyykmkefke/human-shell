@@ -41,7 +41,7 @@ use surfman::{
     SurfaceType,
 };
 use url::Url;
-use webrender_api::units::{DeviceIntPoint, DeviceIntRect};
+use webrender_api::units::DeviceIntRect;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{
@@ -153,181 +153,8 @@ fn normalize_url(raw: &str) -> Option<Url> {
 // 进程内 Servo RenderingContext（surfman + gleam/glow）
 // ---------------------------------------------------------------------------
 
-struct HeadlessTileContext {
-    gleam_gl: Rc<dyn gl::Gl>,
-    glow_gl: Arc<glow::Context>,
-    device: RefCell<surfman::Device>,
-    context: RefCell<surfman::Context>,
-    size: Cell<PhysicalSize<u32>>,
-}
-
 fn s<T, E: std::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
     r.map_err(|e| format!("{e:?}"))
-}
-
-impl HeadlessTileContext {
-    fn new(width: u32, height: u32) -> Result<Self, String> {
-        let connection = s(Connection::new())?;
-        let adapter = s(connection.create_low_power_adapter())?;
-        let device = s(connection.create_device(&adapter))?;
-        let gl_api = connection.gl_api();
-
-        let flags = ContextAttributeFlags::ALPHA
-            | ContextAttributeFlags::DEPTH
-            | ContextAttributeFlags::STENCIL;
-        let version = match gl_api {
-            GLApi::GLES => GLVersion { major: 3, minor: 0 },
-            GLApi::GL => GLVersion { major: 3, minor: 2 },
-        };
-        let descriptor =
-            s(device.create_context_descriptor(&ContextAttributes { flags, version }))?;
-        let mut context = s(device.create_context(&descriptor, None))?;
-
-        let surface = s(device.create_surface(
-            &context,
-            SurfaceAccess::GPUOnly,
-            SurfaceType::Generic {
-                size: euclid::default::Size2D::new(width as i32, height as i32),
-            },
-        ))?;
-        s(device
-            .bind_surface_to_context(&mut context, surface)
-            .map_err(|(e, _)| e))?;
-        s(device.make_context_current(&context))?;
-
-        let gleam_gl: Rc<dyn gl::Gl> = match gl_api {
-            GLApi::GL => unsafe {
-                gl::GlFns::load_with(|name| device.get_proc_address(&context, name))
-            },
-            GLApi::GLES => unsafe {
-                gl::GlesFns::load_with(|name| device.get_proc_address(&context, name))
-            },
-        };
-        let glow_gl = unsafe {
-            glow::Context::from_loader_function(|name| device.get_proc_address(&context, name))
-        };
-
-        Ok(Self {
-            gleam_gl,
-            glow_gl: Arc::new(glow_gl),
-            device: RefCell::new(device),
-            context: RefCell::new(context),
-            size: Cell::new(PhysicalSize::new(width, height)),
-        })
-    }
-
-    fn current_framebuffer(&self) -> Option<u32> {
-        let device = self.device.borrow();
-        let context = self.context.borrow();
-        device
-            .context_surface_info(&context)
-            .ok()
-            .flatten()
-            .and_then(|info| info.framebuffer_object)
-            .map(|f| f.0.get())
-    }
-}
-
-impl Drop for HeadlessTileContext {
-    fn drop(&mut self) {
-        let device = self.device.borrow();
-        let mut context = self.context.borrow_mut();
-        if let Ok(Some(mut surface)) = device.unbind_surface_from_context(&mut context) {
-            let _ = device.destroy_surface(&mut context, &mut surface);
-        }
-        let _ = device.destroy_context(&mut context);
-    }
-}
-
-impl RenderingContext for HeadlessTileContext {
-    fn prepare_for_rendering(&self) {
-        let fb = self.current_framebuffer().unwrap_or(0);
-        self.gleam_gl.bind_framebuffer(gl::FRAMEBUFFER, fb);
-    }
-
-    fn read_to_image(&self, source_rectangle: DeviceIntRect) -> Option<servo::RgbaImage> {
-        let fb = self.current_framebuffer().unwrap_or(0);
-        let gl = &self.gleam_gl;
-        gl.bind_framebuffer(gl::FRAMEBUFFER, fb);
-        gl.bind_vertex_array(0);
-
-        let w = source_rectangle.width().max(0) as usize;
-        let h = source_rectangle.height().max(0) as usize;
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let mut pixels = gl.read_pixels(
-            source_rectangle.min.x,
-            source_rectangle.min.y,
-            w as i32,
-            h as i32,
-            gl::RGBA,
-            gl::UNSIGNED_BYTE,
-        );
-        if pixels.len() < w * h * 4 {
-            return None;
-        }
-        let stride = w * 4;
-        for y in 0..h / 2 {
-            let (top, bottom) = pixels.split_at_mut((h - y - 1) * stride);
-            top[y * stride..(y + 1) * stride].swap_with_slice(&mut bottom[..stride]);
-        }
-        servo::RgbaImage::from_raw(w as u32, h as u32, pixels)
-    }
-
-    fn size(&self) -> PhysicalSize<u32> {
-        self.size.get()
-    }
-
-    fn resize(&self, size: PhysicalSize<u32>) {
-        let mut context = self.context.borrow_mut();
-        let device = self.device.borrow();
-        let s2d = euclid::default::Size2D::new(size.width as i32, size.height as i32);
-        if let Ok(Some(mut surface)) = device.unbind_surface_from_context(&mut context) {
-            let _ = device.destroy_surface(&mut context, &mut surface);
-        }
-        let result = s(device.create_surface(
-            &context,
-            SurfaceAccess::GPUOnly,
-            SurfaceType::Generic { size: s2d },
-        ))
-        .and_then(|surface| {
-            s(device
-                .bind_surface_to_context(&mut context, surface)
-                .map_err(|(e, _)| e))
-        });
-        match result {
-            Ok(()) => {
-                let _ = device.make_context_current(&context);
-                self.size.set(size);
-            }
-            Err(e) => eprintln!("[shell-launch] recreate surface({size:?}) failed: {e}"),
-        }
-    }
-
-    fn present(&self) {}
-
-    fn make_current(&self) -> Result<(), surfman::Error> {
-        let device = self.device.borrow();
-        let context = self.context.borrow();
-        device.make_context_current(&context)
-    }
-
-    fn gleam_gl_api(&self) -> Rc<dyn gl::Gl> {
-        self.gleam_gl.clone()
-    }
-
-    fn glow_gl_api(&self) -> Arc<glow::Context> {
-        self.glow_gl.clone()
-    }
-
-    fn connection(&self) -> Option<Connection> {
-        Some(self.device.borrow().connection())
-    }
-
-    fn adapter(&self) -> Option<surfman::Adapter> {
-        Some(self.device.borrow().adapter())
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -761,7 +588,7 @@ fn run_mcp_handoff(
 
 struct PaneView {
     pane: PaneId,
-    context: Rc<HeadlessTileContext>,
+    context: Rc<GpuPaneContext>,
     delegate: Rc<LaunchDelegate>,
     webview: WebView,
 }
@@ -890,18 +717,32 @@ impl UiFonts {
                     }
                     let idx = (py as usize * buf_w + px as usize) * 4;
                     let a = (c * alpha_scale).clamp(0.0, 1.0);
-                    let src = [color.0, color.1, color.2];
-                    for k in 0..3 {
-                        let dst = buf[idx + k] as f32;
-                        buf[idx + k] = (src[k] as f32 * a + dst * (1.0 - a)).round() as u8;
-                    }
-                    buf[idx + 3] = 255;
+                    blend_over(buf, idx, color.0, color.1, color.2, a);
                 });
             }
             caret += scaled.h_advance(gid);
         }
         caret
     }
+}
+
+fn blend_over(buf: &mut [u8], idx: usize, r: u8, g: u8, b: u8, a: f32) {
+    if a <= 0.0 {
+        return;
+    }
+    let sa = a.clamp(0.0, 1.0);
+    let da = buf[idx + 3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.0 {
+        return;
+    }
+    let src = [r as f32, g as f32, b as f32];
+    for k in 0..3 {
+        let d = buf[idx + k] as f32;
+        let out = (src[k] * sa + d * da * (1.0 - sa)) / out_a;
+        buf[idx + k] = out.round().clamp(0.0, 255.0) as u8;
+    }
+    buf[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
 fn fill_rect(
@@ -925,12 +766,7 @@ fn fill_rect(
     for py in y0..y1 {
         for px in x0..x1 {
             let idx = (py as usize * buf_w + px as usize) * 4;
-            for k in 0..3 {
-                let dst = buf[idx + k] as f32;
-                let src = [color.0, color.1, color.2][k] as f32;
-                buf[idx + k] = (src * a + dst * (1.0 - a)).round() as u8;
-            }
-            buf[idx + 3] = 255;
+            blend_over(buf, idx, color.0, color.1, color.2, a);
         }
     }
 }
@@ -1053,77 +889,6 @@ impl WindowPresenter {
         (self.win_w, self.win_h)
     }
 
-    fn canvas_size(&self) -> (i32, i32) {
-        (self.canvas_w, self.canvas_h)
-    }
-
-    fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        let (w, h) = (width as i32, height as i32);
-        if (w, h) == (self.win_w, self.win_h) && (w, h) == (self.canvas_w, self.canvas_h) {
-            return;
-        }
-        if (w, h) != (self.win_w, self.win_h) {
-            let result = self
-                .device
-                .resize_bound_surface(&mut self.context, euclid::default::Size2D::new(w, h));
-            match result {
-                Ok(()) => {
-                    self.win_w = w;
-                    self.win_h = h;
-                }
-                Err(e) => {
-                    eprintln!("[shell-launch] presenter resize({w}x{h}) failed: {e:?}");
-                    return;
-                }
-            }
-        }
-        if (w, h) != (self.canvas_w, self.canvas_h) {
-            let _ = self.device.make_context_current(&self.context);
-            let gl = &self.gl;
-            gl.delete_framebuffers(&[self.fbo]);
-            gl.delete_textures(&[self.texture]);
-            let texture = gl.gen_textures(1)[0];
-            gl.bind_texture(gl::TEXTURE_2D, texture);
-            gl.tex_image_2d(
-                gl::TEXTURE_2D,
-                0,
-                gl::RGBA8 as i32,
-                w,
-                h,
-                0,
-                gl::RGBA,
-                gl::UNSIGNED_BYTE,
-                None,
-            );
-            gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
-            gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
-            gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
-            gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
-            let fbo = gl.gen_framebuffers(1)[0];
-            gl.bind_framebuffer(gl::FRAMEBUFFER, fbo);
-            gl.framebuffer_texture_2d(
-                gl::FRAMEBUFFER,
-                gl::COLOR_ATTACHMENT0,
-                gl::TEXTURE_2D,
-                texture,
-                0,
-            );
-            gl.bind_framebuffer(gl::FRAMEBUFFER, 0);
-            self.texture = texture;
-            self.fbo = fbo;
-            self.canvas_w = w;
-            self.canvas_h = h;
-            self.flip = vec![0u8; (w as usize) * (h as usize) * 4];
-        }
-        log(&format!(
-            "presenter resized physical={w}x{h} canvas={}x{}",
-            self.canvas_w, self.canvas_h
-        ));
-    }
-
     /// 把 RGBA（顶行在前）画布上传到纹理，经 FBO blit 铺满窗口 widget surface，再 swap 上屏。
     /// 返回上屏帧的 (red, blue, bright, total) 像素统计（从窗口默认帧缓冲回读，证明实际画到窗口上的内容）。
     fn present(&mut self, buf: &[u8]) -> (usize, usize, usize, usize) {
@@ -1195,6 +960,515 @@ impl Drop for WindowPresenter {
             let _ = self.device.destroy_surface(&mut self.context, &mut surface);
         }
         let _ = self.device.destroy_context(&mut self.context);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU 合成：共享 GL 上下文（窗口 widget surface）+ 每窗格 FBO 纹理 + blit 合成
+// ---------------------------------------------------------------------------
+
+fn create_color_target(
+    gl: &Rc<dyn gl::Gl>,
+    w: i32,
+    h: i32,
+) -> Result<(gl::GLuint, gl::GLuint), String> {
+    let w = w.max(1);
+    let h = h.max(1);
+    let texture = gl.gen_textures(1)[0];
+    gl.bind_texture(gl::TEXTURE_2D, texture);
+    gl.tex_image_2d(
+        gl::TEXTURE_2D,
+        0,
+        gl::RGBA8 as i32,
+        w,
+        h,
+        0,
+        gl::RGBA,
+        gl::UNSIGNED_BYTE,
+        None,
+    );
+    gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
+    gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+    gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
+    gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
+    let fbo = gl.gen_framebuffers(1)[0];
+    gl.bind_framebuffer(gl::FRAMEBUFFER, fbo);
+    gl.framebuffer_texture_2d(
+        gl::FRAMEBUFFER,
+        gl::COLOR_ATTACHMENT0,
+        gl::TEXTURE_2D,
+        texture,
+        0,
+    );
+    let status = gl.check_frame_buffer_status(gl::FRAMEBUFFER);
+    gl.bind_framebuffer(gl::FRAMEBUFFER, 0);
+    if status != gl::FRAMEBUFFER_COMPLETE {
+        gl.delete_framebuffers(&[fbo]);
+        gl.delete_textures(&[texture]);
+        return Err(format!("fbo incomplete: {status:#x}"));
+    }
+    Ok((texture, fbo))
+}
+
+struct SharedGl {
+    device: WinDevice,
+    context: RefCell<WinContext>,
+    gl: Rc<dyn gl::Gl>,
+    glow_gl: Arc<glow::Context>,
+    gl_api: GLApi,
+}
+
+impl SharedGl {
+    fn new(window: &Window) -> Result<Rc<Self>, String> {
+        let connection = s(WinConnection::new())?;
+        let adapter = s(connection.create_low_power_adapter())?;
+        let device = s(connection.create_device(&adapter))?;
+        let gl_api = connection.gl_api();
+        let version = match gl_api {
+            GLApi::GLES => GLVersion { major: 3, minor: 0 },
+            GLApi::GL => GLVersion { major: 3, minor: 2 },
+        };
+        let descriptor = s(device.create_context_descriptor(&ContextAttributes {
+            flags: ContextAttributeFlags::ALPHA,
+            version,
+        }))?;
+        let mut context = s(device.create_context(&descriptor, None))?;
+        let size = window.inner_size();
+        let (win_w, win_h) = (size.width.max(1) as i32, size.height.max(1) as i32);
+        let handle = window
+            .window_handle()
+            .map_err(|e| format!("window_handle: {e:?}"))?;
+        let native_widget = s(connection.create_native_widget_from_window_handle(
+            handle,
+            euclid::default::Size2D::new(win_w, win_h),
+        ))?;
+        let surface = s(device.create_surface(
+            &context,
+            SurfaceAccess::GPUOnly,
+            SurfaceType::Widget { native_widget },
+        ))?;
+        s(device
+            .bind_surface_to_context(&mut context, surface)
+            .map_err(|(e, _)| e))?;
+        s(device.make_context_current(&context))?;
+        let gl: Rc<dyn gl::Gl> = match gl_api {
+            GLApi::GL => unsafe {
+                gl::GlFns::load_with(|name| device.get_proc_address(&context, name))
+            },
+            GLApi::GLES => unsafe {
+                gl::GlesFns::load_with(|name| device.get_proc_address(&context, name))
+            },
+        };
+        let glow_gl = unsafe {
+            glow::Context::from_loader_function(|name| device.get_proc_address(&context, name))
+        };
+        Ok(Rc::new(Self {
+            device,
+            context: RefCell::new(context),
+            gl,
+            glow_gl: Arc::new(glow_gl),
+            gl_api,
+        }))
+    }
+
+    fn make_current(&self) -> Result<(), surfman::Error> {
+        let context = self.context.borrow();
+        self.device.make_context_current(&context)
+    }
+
+    fn resize_surface(&self, w: i32, h: i32) -> Result<(), surfman::Error> {
+        let mut context = self.context.borrow_mut();
+        self.device
+            .resize_bound_surface(&mut context, euclid::default::Size2D::new(w, h))
+    }
+
+    fn present_surface(&self) {
+        let mut context = self.context.borrow_mut();
+        let _ = self.device.present_bound_surface(&mut context);
+    }
+}
+
+impl Drop for SharedGl {
+    fn drop(&mut self) {
+        let mut context = self.context.borrow_mut();
+        if let Ok(Some(mut surface)) = self.device.unbind_surface_from_context(&mut context) {
+            let _ = self.device.destroy_surface(&mut context, &mut surface);
+        }
+        let _ = self.device.destroy_context(&mut context);
+    }
+}
+
+struct GpuPaneContext {
+    shared: Rc<SharedGl>,
+    texture: Cell<gl::GLuint>,
+    fbo: Cell<gl::GLuint>,
+    size: Cell<PhysicalSize<u32>>,
+}
+
+impl GpuPaneContext {
+    fn new(shared: Rc<SharedGl>, width: u32, height: u32) -> Result<Rc<Self>, String> {
+        let _ = shared.make_current();
+        let (texture, fbo) = create_color_target(&shared.gl, width as i32, height as i32)?;
+        Ok(Rc::new(Self {
+            shared,
+            texture: Cell::new(texture),
+            fbo: Cell::new(fbo),
+            size: Cell::new(PhysicalSize::new(width.max(1), height.max(1))),
+        }))
+    }
+
+    fn recreate(&self, w: u32, h: u32) {
+        let w = w.max(1);
+        let h = h.max(1);
+        let _ = self.shared.make_current();
+        let gl = &self.shared.gl;
+        gl.delete_framebuffers(&[self.fbo.get()]);
+        gl.delete_textures(&[self.texture.get()]);
+        match create_color_target(gl, w as i32, h as i32) {
+            Ok((texture, fbo)) => {
+                self.texture.set(texture);
+                self.fbo.set(fbo);
+                self.size.set(PhysicalSize::new(w, h));
+            }
+            Err(e) => eprintln!("[shell-launch] pane fbo recreate({w}x{h}) failed: {e}"),
+        }
+    }
+}
+
+impl Drop for GpuPaneContext {
+    fn drop(&mut self) {
+        let _ = self.shared.make_current();
+        let gl = &self.shared.gl;
+        gl.delete_framebuffers(&[self.fbo.get()]);
+        gl.delete_textures(&[self.texture.get()]);
+    }
+}
+
+impl RenderingContext for GpuPaneContext {
+    fn prepare_for_rendering(&self) {
+        let _ = self.shared.make_current();
+        let gl = &self.shared.gl;
+        let size = self.size.get();
+        gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo.get());
+        gl.viewport(0, 0, size.width as i32, size.height as i32);
+    }
+
+    fn read_to_image(&self, source_rectangle: DeviceIntRect) -> Option<servo::RgbaImage> {
+        let _ = self.shared.make_current();
+        let gl = &self.shared.gl;
+        gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo.get());
+        gl.bind_vertex_array(0);
+        let w = source_rectangle.width().max(0) as usize;
+        let h = source_rectangle.height().max(0) as usize;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let mut pixels = gl.read_pixels(
+            source_rectangle.min.x,
+            source_rectangle.min.y,
+            w as i32,
+            h as i32,
+            gl::RGBA,
+            gl::UNSIGNED_BYTE,
+        );
+        if pixels.len() < w * h * 4 {
+            return None;
+        }
+        let stride = w * 4;
+        for y in 0..h / 2 {
+            let (top, bottom) = pixels.split_at_mut((h - y - 1) * stride);
+            top[y * stride..(y + 1) * stride].swap_with_slice(&mut bottom[..stride]);
+        }
+        servo::RgbaImage::from_raw(w as u32, h as u32, pixels)
+    }
+
+    fn size(&self) -> PhysicalSize<u32> {
+        self.size.get()
+    }
+
+    fn resize(&self, size: PhysicalSize<u32>) {
+        if self.size.get() == size {
+            return;
+        }
+        self.recreate(size.width, size.height);
+    }
+
+    fn present(&self) {}
+
+    fn make_current(&self) -> Result<(), surfman::Error> {
+        self.shared.make_current()
+    }
+
+    fn gleam_gl_api(&self) -> Rc<dyn gl::Gl> {
+        self.shared.gl.clone()
+    }
+
+    fn glow_gl_api(&self) -> Arc<glow::Context> {
+        self.shared.glow_gl.clone()
+    }
+
+    fn connection(&self) -> Option<Connection> {
+        None
+    }
+
+    fn adapter(&self) -> Option<surfman::Adapter> {
+        None
+    }
+}
+
+struct GpuPresenter {
+    shared: Rc<SharedGl>,
+    ui_tex: gl::GLuint,
+    ui_program: gl::GLuint,
+    ui_vao: gl::GLuint,
+    ui_vbo: gl::GLuint,
+    canvas_w: i32,
+    canvas_h: i32,
+    win_w: i32,
+    win_h: i32,
+    flip: Vec<u8>,
+    present_frames: u32,
+}
+
+fn compile_shader(gl: &Rc<dyn gl::Gl>, ty: gl::GLenum, src: &str) -> Result<gl::GLuint, String> {
+    let shader = gl.create_shader(ty);
+    gl.shader_source(shader, &[src.as_bytes()]);
+    gl.compile_shader(shader);
+    let mut ok = [0i32];
+    unsafe {
+        gl.get_shader_iv(shader, gl::COMPILE_STATUS, &mut ok);
+    }
+    if ok[0] == 0 {
+        let info = gl.get_shader_info_log(shader);
+        gl.delete_shader(shader);
+        return Err(format!("shader compile failed: {info}"));
+    }
+    Ok(shader)
+}
+
+impl GpuPresenter {
+    fn new(window: &Window, canvas_w: u32, canvas_h: u32) -> Result<Self, String> {
+        let shared = SharedGl::new(window)?;
+        let gl = shared.gl.clone();
+        let _ = shared.make_current();
+        let (ui_tex, ui_fbo) = create_color_target(&gl, canvas_w as i32, canvas_h as i32)?;
+        gl.delete_framebuffers(&[ui_fbo]);
+        let (vs_src, fs_src) = if shared.gl_api == GLApi::GLES {
+            (
+                "#version 300 es\nin vec2 a_pos; in vec2 a_uv; out vec2 v_uv;\nvoid main(){ v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }\n",
+                "#version 300 es\nprecision mediump float;\nin vec2 v_uv; out vec4 o_color; uniform sampler2D u_tex;\nvoid main(){ o_color = texture(u_tex, v_uv); }\n",
+            )
+        } else {
+            (
+                "#version 150\nin vec2 a_pos; in vec2 a_uv; out vec2 v_uv;\nvoid main(){ v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }\n",
+                "#version 150\nin vec2 v_uv; out vec4 o_color; uniform sampler2D u_tex;\nvoid main(){ o_color = texture(u_tex, v_uv); }\n",
+            )
+        };
+        let vs = compile_shader(&gl, gl::VERTEX_SHADER, vs_src)?;
+        let fs = compile_shader(&gl, gl::FRAGMENT_SHADER, fs_src)?;
+        let program = gl.create_program();
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.bind_attrib_location(program, 0, "a_pos");
+        gl.bind_attrib_location(program, 1, "a_uv");
+        gl.link_program(program);
+        let mut linked = [0i32];
+        unsafe {
+            gl.get_program_iv(program, gl::LINK_STATUS, &mut linked);
+        }
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        if linked[0] == 0 {
+            let info = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(format!("program link failed: {info}"));
+        }
+        let vao = gl.gen_vertex_arrays(1)[0];
+        let vbo = gl.gen_buffers(1)[0];
+        let verts: [f32; 16] = [
+            -1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        ];
+        gl.bind_vertex_array(vao);
+        gl.bind_buffer(gl::ARRAY_BUFFER, vbo);
+        gl::buffer_data(&*gl, gl::ARRAY_BUFFER, &verts, gl::STATIC_DRAW);
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer(0, 2, gl::FLOAT, false, 16, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer(1, 2, gl::FLOAT, false, 16, 8);
+        gl.bind_vertex_array(0);
+        gl.bind_buffer(gl::ARRAY_BUFFER, 0);
+        let size = window.inner_size();
+        let (win_w, win_h) = (size.width.max(1) as i32, size.height.max(1) as i32);
+        Ok(Self {
+            shared,
+            ui_tex,
+            ui_program: program,
+            ui_vao: vao,
+            ui_vbo: vbo,
+            canvas_w: canvas_w as i32,
+            canvas_h: canvas_h as i32,
+            win_w,
+            win_h,
+            flip: vec![0u8; (canvas_w * canvas_h * 4) as usize],
+            present_frames: 0,
+        })
+    }
+
+    fn size(&self) -> (i32, i32) {
+        (self.win_w, self.win_h)
+    }
+
+    fn canvas_size(&self) -> (i32, i32) {
+        (self.canvas_w, self.canvas_h)
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let (w, h) = (width as i32, height as i32);
+        if (w, h) == (self.win_w, self.win_h) && (w, h) == (self.canvas_w, self.canvas_h) {
+            return;
+        }
+        if (w, h) != (self.win_w, self.win_h) {
+            if let Err(e) = self.shared.resize_surface(w, h) {
+                eprintln!("[shell-launch] presenter resize({w}x{h}) failed: {e:?}");
+                return;
+            }
+            self.win_w = w;
+            self.win_h = h;
+        }
+        if (w, h) != (self.canvas_w, self.canvas_h) {
+            let gl = self.shared.gl.clone();
+            let _ = self.shared.make_current();
+            gl.delete_textures(&[self.ui_tex]);
+            match create_color_target(&gl, w, h) {
+                Ok((tex, fbo)) => {
+                    gl.delete_framebuffers(&[fbo]);
+                    self.ui_tex = tex;
+                }
+                Err(e) => eprintln!("[shell-launch] presenter ui texture failed: {e}"),
+            }
+            self.canvas_w = w;
+            self.canvas_h = h;
+            self.flip = vec![0u8; (w as usize) * (h as usize) * 4];
+        }
+        log(&format!(
+            "presenter resized physical={w}x{h} canvas={}x{}",
+            self.canvas_w, self.canvas_h
+        ));
+    }
+
+    /// GPU 合成：把各窗格 FBO 纹理 blit 到窗口 widget surface，再叠加透明 UI 覆盖层纹理，
+    /// 回读窗口帧缓冲统计像素（证明实际画到窗口上的内容）并 swap 上屏。
+    fn present(
+        &mut self,
+        panes: &[(Rect, gl::GLuint, i32, i32)],
+        ui_buf: &[u8],
+    ) -> (usize, usize, usize, usize, usize) {
+        let gl = self.shared.gl.clone();
+        let _ = self.shared.make_current();
+        gl.disable(gl::SCISSOR_TEST);
+        gl.disable(gl::BLEND);
+        gl.bind_framebuffer(gl::FRAMEBUFFER, 0);
+        gl.viewport(0, 0, self.win_w, self.win_h);
+        gl.clear_color(0.0, 0.0, 0.0, 1.0);
+        gl.clear(gl::COLOR_BUFFER_BIT);
+        let cw = self.canvas_w.max(1) as f64;
+        let ch = self.canvas_h.max(1) as f64;
+        for (rect, fbo, pw, ph) in panes {
+            if *fbo == 0 || *pw <= 0 || *ph <= 0 {
+                continue;
+            }
+            let dx0 = (rect.x / cw * self.win_w as f64).round() as i32;
+            let dx1 = ((rect.x + rect.w) / cw * self.win_w as f64).round() as i32;
+            let top0 = (rect.y / ch * self.win_h as f64).round() as i32;
+            let top1 = ((rect.y + rect.h) / ch * self.win_h as f64).round() as i32;
+            let dy0 = self.win_h - top1;
+            let dy1 = self.win_h - top0;
+            gl.bind_framebuffer(gl::READ_FRAMEBUFFER, *fbo);
+            gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, 0);
+            gl.blit_framebuffer(
+                0,
+                0,
+                *pw,
+                *ph,
+                dx0,
+                dy0,
+                dx1,
+                dy1,
+                gl::COLOR_BUFFER_BIT,
+                gl::LINEAR,
+            );
+        }
+        gl.bind_framebuffer(gl::FRAMEBUFFER, 0);
+        let cw_u = self.canvas_w as usize;
+        let ch_u = self.canvas_h as usize;
+        if ui_buf.len() == cw_u * ch_u * 4 && self.flip.len() == ui_buf.len() {
+            for y in 0..ch_u {
+                let src = y * cw_u * 4;
+                let dst = (ch_u - 1 - y) * cw_u * 4;
+                self.flip[dst..dst + cw_u * 4].copy_from_slice(&ui_buf[src..src + cw_u * 4]);
+            }
+            gl.bind_texture(gl::TEXTURE_2D, self.ui_tex);
+            gl.tex_sub_image_2d(
+                gl::TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.canvas_w,
+                self.canvas_h,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                &self.flip,
+            );
+            gl.enable(gl::BLEND);
+            gl.blend_func(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+            gl.use_program(self.ui_program);
+            gl.active_texture(gl::TEXTURE0);
+            gl.bind_texture(gl::TEXTURE_2D, self.ui_tex);
+            let loc = gl.get_uniform_location(self.ui_program, "u_tex");
+            gl.uniform_1i(loc, 0);
+            gl.bind_vertex_array(self.ui_vao);
+            gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4);
+            gl.bind_vertex_array(0);
+            gl.use_program(0);
+            gl.disable(gl::BLEND);
+        }
+        gl.flush();
+        let raw = gl.read_pixels(0, 0, self.win_w, self.win_h, gl::RGBA, gl::UNSIGNED_BYTE);
+        let mut red = 0usize;
+        let mut blue = 0usize;
+        let mut bright = 0usize;
+        let mut non_blank = 0usize;
+        for px in raw.chunks_exact(4) {
+            let (r, g, b) = (px[0], px[1], px[2]);
+            if r > 0 || g > 0 || b > 0 {
+                non_blank += 1;
+            }
+            if r > 180 && g < 80 && b < 80 {
+                red += 1;
+            } else if b > 180 && r < 80 && g < 80 {
+                blue += 1;
+            }
+            if r > 170 && g > 170 && b > 170 {
+                bright += 1;
+            }
+        }
+        self.shared.present_surface();
+        self.present_frames += 1;
+        (red, blue, bright, raw.len() / 4, non_blank)
+    }
+}
+
+impl Drop for GpuPresenter {
+    fn drop(&mut self) {
+        let gl = self.shared.gl.clone();
+        let _ = self.shared.make_current();
+        gl.delete_textures(&[self.ui_tex]);
+        gl.delete_buffers(&[self.ui_vbo]);
+        gl.delete_vertex_arrays(&[self.ui_vao]);
+        gl.delete_program(self.ui_program);
     }
 }
 
@@ -1320,7 +1594,7 @@ struct App {
     dock_window: Option<Window>,
     dock_session: Option<String>,
     dock_release_at: Option<Instant>,
-    presenter: Option<WindowPresenter>,
+    presenter: Option<GpuPresenter>,
     fonts: Rc<UiFonts>,
     find_rect: Option<(PaneId, Rect)>,
     find_ui: (usize, usize),
@@ -1528,11 +1802,18 @@ impl App {
         let Some(servo) = self.servo.as_ref() else {
             return;
         };
-        let context = match HeadlessTileContext::new(width, height) {
-            Ok(c) => Rc::new(c),
+        let Some(shared) = self.presenter.as_ref().map(|p| p.shared.clone()) else {
+            eprintln!(
+                "[shell-launch] GpuPaneContext failed for pane {}: no presenter",
+                pane.0
+            );
+            return;
+        };
+        let context = match GpuPaneContext::new(shared, width, height) {
+            Ok(c) => c,
             Err(e) => {
                 eprintln!(
-                    "[shell-launch] HeadlessTileContext failed for pane {}: {e}",
+                    "[shell-launch] GpuPaneContext failed for pane {}: {e}",
                     pane.0
                 );
                 return;
@@ -2772,86 +3053,40 @@ impl App {
         let cw = self.canvas_w;
         let ch = self.canvas_h;
         let layout = self.session.layout();
-        let mut buf = vec![0u8; (cw * ch * 4) as usize];
-        for px in buf.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-        let mut composited = 0usize;
-        for (pane, rect) in &layout {
-            let Some(view) = self.views.iter().find(|v| v.pane == *pane) else {
-                continue;
-            };
-            let w = rect.w.round().max(1.0) as i32;
-            let h = rect.h.round().max(1.0) as i32;
-            let x0 = rect.x.round() as i32;
-            let y0 = rect.y.round() as i32;
-            let _ = view.context.make_current();
-            let Some(img) = view.context.read_to_image(DeviceIntRect::new(
-                DeviceIntPoint::zero(),
-                DeviceIntPoint::new(w, h),
-            )) else {
-                continue;
-            };
-            composited += 1;
-            let raw = img.as_raw();
-            let sw = w as usize;
-            let sh = h as usize;
-            for row in 0..sh {
-                let dy = y0 + row as i32;
-                if dy < 0 || dy >= ch as i32 {
-                    continue;
-                }
-                let src_start = row * sw * 4;
-                if src_start + sw * 4 > raw.len() {
-                    break;
-                }
-                let dx0 = x0.max(0);
-                let dx1 = (x0 + sw as i32).min(cw as i32);
-                let copy_len = ((dx1 - dx0) * 4) as usize;
-                if copy_len == 0 {
-                    continue;
-                }
-                let src_off = ((dx0 - x0) * 4) as usize;
-                let dst_off = ((dy as usize) * cw as usize + dx0 as usize) * 4;
-                buf[dst_off..dst_off + copy_len]
-                    .copy_from_slice(&raw[src_start + src_off..src_start + src_off + copy_len]);
-            }
-        }
-        let mut non_blank = 0usize;
-        let mut red = 0usize;
-        let mut blue = 0usize;
-        for px in buf.chunks_exact(4) {
-            let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
-            if a > 0 && (r > 0 || g > 0 || b > 0) {
-                non_blank += 1;
-            }
-            if r > 180 && g < 80 && b < 80 {
-                red += 1;
-            }
-            if b > 180 && r < 80 && g < 80 {
-                blue += 1;
-            }
-        }
-        self.last_readback = Some((buf.len() / 4, non_blank, red));
-        self.last_blue = blue;
-        self.readback_count += 1;
-        let sig = (self.views.len(), composited, red > 0, blue > 0);
-        if self.readback_count <= 3 || self.last_sig != Some(sig) {
-            self.last_sig = Some(sig);
-            log(&format!(
-                "composite views={} panes={} composited={} pixels={} non_blank={} red={} blue={}",
-                self.views.len(),
-                layout.len(),
-                composited,
-                buf.len() / 4,
-                non_blank,
-                red,
-                blue
-            ));
-        }
-        self.draw_ui_overlay(&mut buf);
+        let mut ui_buf = vec![0u8; (cw * ch * 4) as usize];
+        self.draw_ui_overlay(&mut ui_buf);
+        let panes: Vec<(Rect, gl::GLuint, i32, i32)> = layout
+            .iter()
+            .filter_map(|(pane, rect)| {
+                let view = self.views.iter().find(|v| v.pane == *pane)?;
+                let size = view.context.size();
+                Some((
+                    *rect,
+                    view.context.fbo.get(),
+                    size.width as i32,
+                    size.height as i32,
+                ))
+            })
+            .collect();
         if let Some(presenter) = self.presenter.as_mut() {
-            let (pr, pb, pbright, ptotal) = presenter.present(&buf);
+            let (pr, pb, pbright, ptotal, non_blank) = presenter.present(&panes, &ui_buf);
+            self.last_readback = Some((ptotal, non_blank, pr));
+            self.last_blue = pb;
+            self.readback_count += 1;
+            let sig = (self.views.len(), panes.len(), pr > 0, pb > 0);
+            if self.readback_count <= 3 || self.last_sig != Some(sig) {
+                self.last_sig = Some(sig);
+                log(&format!(
+                    "composite views={} panes={} composited={} pixels={} non_blank={} red={} blue={}",
+                    self.views.len(),
+                    layout.len(),
+                    panes.len(),
+                    ptotal,
+                    non_blank,
+                    pr,
+                    pb
+                ));
+            }
             self.present_frames = presenter.present_frames;
             let (ww, wh) = presenter.size();
             let (pcw, pch) = presenter.canvas_size();
@@ -3398,7 +3633,7 @@ impl ApplicationHandler<ShellUserEvent> for App {
                         w.inner_size().width,
                         w.inner_size().height
                     ));
-                    match WindowPresenter::new(&w, WIDTH, HEIGHT) {
+                    match GpuPresenter::new(&w, WIDTH, HEIGHT) {
                         Ok(p) => {
                             log(&format!(
                                 "presenter ready size={}x{} canvas={WIDTH}x{HEIGHT}",
@@ -3495,7 +3730,6 @@ impl ApplicationHandler<ShellUserEvent> for App {
                         p.resize(size.width, size.height);
                     }
                     self.sync_views();
-                    self.ui_dirty = true;
                 }
             }
             WindowEvent::RedrawRequested => {

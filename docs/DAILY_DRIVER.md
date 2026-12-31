@@ -272,9 +272,34 @@ Windows 交互日志：`present frames=1 size=800x600 canvas=800x600 bright=4598
 
 **仍未做**：多窗格仍是每窗格独立 WebView + CPU 拼接回读（未做跨上下文 GPU 零拷贝合成/共享纹理）；无标签页/书签/历史 UI（只有键盘/命令面板后退前进）；`<select>`/`<input type=file|color>`/`alert()`/tooltip 等其它 embedder control 仍忽略；右键菜单为 Servo 英文标签；IME 候选框仅调用 `set_ime_cursor_area`（未自绘候选窗，真实中文 IME 需人工验证）；鼠标拖选在极小字号/行首边缘命中较苛刻。
 
+## 4.8 GPU 合成（共享 GL 上下文 + 窗格 FBO 纹理 blit + 透明 UI 叠加层）（2026-12-31 续）
+
+**背景**：§4.2 起多窗格一直是「每窗格独立 `HeadlessTileContext`（独立 surfman device/context + Generic surface）→ 每帧逐窗格 `glReadPixels` 回读 → CPU 拼接 800×600/动态画布 → 整幅 `glTexSubImage2D` 上传 → `glBlitFramebuffer` 上屏」。CPU 拼接与多次回读/上传随窗格数线性增长。本轮改为单一共享 GL 上下文内完成全部合成：
+
+- **`SharedGl`**：在窗口 widget surface 上创建唯一 surfman 设备/上下文（Linux 用 `surfman::x11::*` 类型别名，Windows 用 WGL 默认类型），持有 `gleam::gl::Gl`、`glow::Context` 与 `GLApi`；`resize_surface`/`present_surface` 封装 widget surface 的 `resize_bound_surface`/`present_bound_surface`。
+- **`GpuPaneContext`**（替代 `HeadlessTileContext`）：共享 `SharedGl` + 自有 RGBA8 纹理/FBO（`create_color_target` 校验 FBO 完整）；`prepare_for_rendering` 绑定自身 FBO 并 `glViewport(0,0,w,h)`，Servo 直接渲染进窗格纹理；`resize` 删除旧 FBO/纹理并按新尺寸重建（`webview.resize` 触发 Servo `set_needs_repaint(Resize)`）；`connection()/adapter()` 返回 `None`（仅影响 WebGL external image，其余渲染/输入/查找/菜单/Dock 不受影响）。
+- **`GpuPresenter`**：`present(panes, ui_buf)` 在共享上下文内：绑定窗口默认帧缓冲（0）→ 清屏 → 对每个窗格 `glBindFramebuffer(READ, pane_fbo)` + `glBindFramebuffer(DRAW, 0)` + `glBlitFramebuffer(0,0,pw,ph → 目标窗格 rect，Y 翻转映射)`（线性过滤）→ 透明 UI 缓冲 `ui_buf` 行翻转后 `glTexSubImage2D` 到 `ui_tex` → 用 GLSL 着色器（GL `#version 150` / GLES `#version 300 es`，全屏 quad VAO/VBO）以 `GL_BLEND(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)` 叠加 → 回读窗口帧缓冲仅统计 `red/blue/bright/non_blank`（用于 `composite`/`present` 日志与回归断言）→ `present_bound_surface` swap。`resize` 同步 `resize_bound_surface` 与 `ui_tex`/`flip` 重建。
+- **UI 叠加层透明化**：`fill_rect`/`UiFonts::draw_text` 改为 `blend_over` 标准 source-over 合成（dst alpha=255 时与原公式完全一致，兼容 Dock 不透明画布；透明底上正确产生 alpha 供 GL 混合）；`readback_composite` 每帧生成全透明 `ui_buf` 调用 `draw_ui_overlay`（顶栏/HUD/查找框/状态栏/命令面板/右键菜单），不再持有不透明 CPU 合成缓冲。
+- **Dock 保持原 `WindowPresenter`（CPU 画布 360×120）**，只删除其未用的 `resize`/`canvas_size`。
+
+**验证（WSL2 Xvfb 普通 + MCP 两模式均 `LAUNCH_REGRESSION_EXIT=0`）**：
+
+```text
+[shell-launch] composite views=2 panes=2 composited=2 pixels=700000 non_blank=700000 red=337970 blue=339886
+[shell-launch] present frames=1237 size=1000x700 canvas=1000x700 red=337970 blue=339886 bright=2151 total=700000
+[shell-launch] composite views=2 panes=2 composited=2 pixels=700000 non_blank=700000 red=162970 blue=339886
+[shell-launch] frames=… panes=2 views=2 focused=1 active_surfaces=2 pixels=700000 non_blank=698386 red=0 blue=340307 complete=true … exit=0
+```
+
+单页缩放重绘（`/tmp/manual-resize-repaint.log`）：`presenter resized physical=1000x700 canvas=1000x700` → `view resized pane=1 size=1000x700` → 最终 `pixels=700000 non_blank=699311 red=681109 complete=true exit=0`（红页 + 顶栏；缩放后首帧窗口帧缓冲回读可能短暂为旧尺寸/过渡内容，下一帧起完整正确）。
+
+**Windows 原生（GPU 合成）**：`example.com` → `frames=4210 fences_ok=4211 gl_fences_ok=4211 pixels=480000 non_blank=479564 complete=true title="Example Domain" exit=0`；红/蓝两窗格工作区 → `composite views=2 panes=2 composited=2 pixels=480000 red=229200 blue=229200`、`frames=3420 … present=346 exit=0`；`MoveWindow` 实时缩放 1478×994 → `presenter resized physical=1478x994 canvas=1478x994`、`view resized pane=1/2 size=739x994`、最终 `pixels=1469132 non_blank=1469132 red=714613 blue=714613 exit=0`；`win-input-test.ps1` 全流程 `exit=0`（`present frames=68 … red=457718`、`history back can=true`）；交互空闲 8s 累计 CPU 0.5s（`CloseMainWindow` 触发 `CloseRequested`、`frames=22 … exit=0`）；`cargo test --offline --bin shell-launch` 2 passed。
+
+**仍未做**：无标签页/书签/历史 UI（只有键盘/命令面板后退前进）；`<select>`/`<input type=file|color>`/`alert()`/tooltip 等其它 embedder control 仍忽略；右键菜单为 Servo 英文标签；IME 候选框仅调用 `set_ime_cursor_area`（未自绘候选窗，真实中文 IME 需人工验证）；WebGL external image 因 `connection()/adapter()` 返回 `None` 不可用；窗口缩放后首帧回读可能为过渡帧（下一帧正确）；统计仍每帧回读窗口帧缓冲（未做零回读统计）。
+
 ## 5. 风险
 
-- **渲染接线**：`HeadlessTileContext` + `RenderingContext` 在离屏合成面渲染页面并回读；多窗格为**每窗格独立 WebView + CPU 拼接回读**（非 GPU 跨上下文 blit，`present()` 为空操作），主窗口经 `WindowPresenter`（widget surface + 纹理 blit）真正上屏；每窗格各自持有 surfman 上下文与 Servo 进程内渲染线程，窗格数增长时内存/上下文开销线性增加（恢复 3 窗格约 900MB+）。
+- **渲染接线**：§4.8 起多窗格为**单一共享 GL 上下文 + 每窗格 RGBA8 FBO 纹理**，`GpuPresenter` 直接 `glBlitFramebuffer` 合成到窗口 widget surface（UI 叠加层为透明纹理 + GLSL 着色器混合），不再逐窗格回读/CPU 拼接/整幅上传；每窗格仍各自持有 Servo 进程内渲染线程与 WebView，窗格数增长时内存线性增加（恢复 3 窗格约 900MB+）；`connection()/adapter()` 返回 `None` 使 WebGL external image 不可用；统计仍每帧回读窗口帧缓冲（`composite`/`present` 日志与回归断言依赖）。Dock 仍用 `WindowPresenter`（CPU 360×120 画布）。
 - **文字 UI**：顶栏/查找/面板/Dock 已用 `ab_glyph` + 系统字体渲染真实文字；中文依赖系统 CJK 字体（Windows `msyh.ttc`、Linux NotoSansCJK，缺失时回退 `?`）；输入框只做单行、无光标闪烁/选区编辑。
 - **输入法**：`Ctrl+L` 地址栏先只接受 ASCII 键盘输入；IME 走 `shell-ime` 的既有状态机（M2 之后再接）。
 - **构建成本**：新 tool 会新增一份 winit/surfman 编译；WSL 复用 `/root/g0c/target-linux` 与 `/root/g0c/servo` 补丁源（`CARGO_TARGET_DIR=/root/g0c/target-linux cargo build --offline --config 'patch.crates-io.servo.path="/root/g0c/servo/components/servo"'`）。Windows 原生（M5）已打通：源码在 `D:/capy-build/g0-fork/servo`（v0.9.0 tarball + 全套 gate 补丁，与 WSL fork 一致），构建脚本 `C:\tmp\build-shell-launch-win.ps1`（vcvars64 + `CARGO_TARGET_DIR=D:/capy-build/servo-target` + `MOZJS_ARCHIVE=D:/capy-build/mozjs-archive/libmozjs-x86_64-pc-windows-msvc.tar.gz`），源码副本 `D:/capy-build/hs-win`（避开中文路径）；增量编译 shell-launch 约 10–20s，依赖/补丁变更时全量约 15–20 分钟。

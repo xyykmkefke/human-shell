@@ -280,13 +280,27 @@ impl RenderingContext for HeadlessTileContext {
 
     fn resize(&self, size: PhysicalSize<u32>) {
         let mut context = self.context.borrow_mut();
-        let result = self.device.borrow().resize_bound_surface(
-            &mut context,
-            euclid::default::Size2D::new(size.width as i32, size.height as i32),
-        );
+        let device = self.device.borrow();
+        let s2d = euclid::default::Size2D::new(size.width as i32, size.height as i32);
+        if let Ok(Some(mut surface)) = device.unbind_surface_from_context(&mut context) {
+            let _ = device.destroy_surface(&mut context, &mut surface);
+        }
+        let result = s(device.create_surface(
+            &context,
+            SurfaceAccess::GPUOnly,
+            SurfaceType::Generic { size: s2d },
+        ))
+        .and_then(|surface| {
+            s(device
+                .bind_surface_to_context(&mut context, surface)
+                .map_err(|(e, _)| e))
+        });
         match result {
-            Ok(()) => self.size.set(size),
-            Err(e) => eprintln!("[shell-launch] resize_bound_surface({size:?}) failed: {e:?}"),
+            Ok(()) => {
+                let _ = device.make_context_current(&context);
+                self.size.set(size);
+            }
+            Err(e) => eprintln!("[shell-launch] recreate surface({size:?}) failed: {e}"),
         }
     }
 
@@ -910,25 +924,75 @@ impl WindowPresenter {
         (self.win_w, self.win_h)
     }
 
+    fn canvas_size(&self) -> (i32, i32) {
+        (self.canvas_w, self.canvas_h)
+    }
+
     fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
         let (w, h) = (width as i32, height as i32);
-        if (w, h) == (self.win_w, self.win_h) {
+        if (w, h) == (self.win_w, self.win_h) && (w, h) == (self.canvas_w, self.canvas_h) {
             return;
         }
-        let result = self
-            .device
-            .resize_bound_surface(&mut self.context, euclid::default::Size2D::new(w, h));
-        match result {
-            Ok(()) => {
-                self.win_w = w;
-                self.win_h = h;
-                log(&format!("presenter resized physical={w}x{h}"));
+        if (w, h) != (self.win_w, self.win_h) {
+            let result = self
+                .device
+                .resize_bound_surface(&mut self.context, euclid::default::Size2D::new(w, h));
+            match result {
+                Ok(()) => {
+                    self.win_w = w;
+                    self.win_h = h;
+                }
+                Err(e) => {
+                    eprintln!("[shell-launch] presenter resize({w}x{h}) failed: {e:?}");
+                    return;
+                }
             }
-            Err(e) => eprintln!("[shell-launch] presenter resize({w}x{h}) failed: {e:?}"),
         }
+        if (w, h) != (self.canvas_w, self.canvas_h) {
+            let _ = self.device.make_context_current(&self.context);
+            let gl = &self.gl;
+            gl.delete_framebuffers(&[self.fbo]);
+            gl.delete_textures(&[self.texture]);
+            let texture = gl.gen_textures(1)[0];
+            gl.bind_texture(gl::TEXTURE_2D, texture);
+            gl.tex_image_2d(
+                gl::TEXTURE_2D,
+                0,
+                gl::RGBA8 as i32,
+                w,
+                h,
+                0,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                None,
+            );
+            gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
+            gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+            gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
+            let fbo = gl.gen_framebuffers(1)[0];
+            gl.bind_framebuffer(gl::FRAMEBUFFER, fbo);
+            gl.framebuffer_texture_2d(
+                gl::FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                texture,
+                0,
+            );
+            gl.bind_framebuffer(gl::FRAMEBUFFER, 0);
+            self.texture = texture;
+            self.fbo = fbo;
+            self.canvas_w = w;
+            self.canvas_h = h;
+            self.flip = vec![0u8; (w as usize) * (h as usize) * 4];
+        }
+        log(&format!(
+            "presenter resized physical={w}x{h} canvas={}x{}",
+            self.canvas_w, self.canvas_h
+        ));
     }
 
     /// 把 RGBA（顶行在前）画布上传到纹理，经 FBO blit 铺满窗口 widget surface，再 swap 上屏。
@@ -1106,6 +1170,9 @@ struct App {
     present_sig: Option<(i32, i32, bool, bool)>,
     present_frames: u32,
     cursor: Option<(f64, f64)>,
+    canvas_w: u32,
+    canvas_h: u32,
+    ui_scale: f64,
     dock_presenter: Option<WindowPresenter>,
     dock_canvas: (usize, usize),
     dock_dirty: bool,
@@ -1132,6 +1199,8 @@ impl App {
         }
         for (id, title) in [
             ("cmd:address", "Address Bar"),
+            ("cmd:back", "Back"),
+            ("cmd:forward", "Forward"),
             ("cmd:find", "Find in Page"),
             ("cmd:split-h", "Split Horizontal"),
             ("cmd:split-v", "Split Vertical"),
@@ -1200,6 +1269,9 @@ impl App {
             present_sig: None,
             present_frames: 0,
             cursor: None,
+            canvas_w: WIDTH,
+            canvas_h: HEIGHT,
+            ui_scale: 1.0,
             dock_presenter: None,
             dock_canvas: (0, 0),
             dock_dirty: false,
@@ -1334,8 +1406,8 @@ impl App {
             let h = rect.h.round().max(1.0) as u32;
             if let Some(view) = self.views.iter_mut().find(|v| v.pane == *pane) {
                 if view.context.size() != PhysicalSize::new(w, h) {
-                    view.context.resize(PhysicalSize::new(w, h));
                     view.webview.resize(PhysicalSize::new(w, h));
+                    log(&format!("view resized pane={} size={w}x{h}", pane.0));
                 }
             } else {
                 let url_str = self
@@ -1457,6 +1529,38 @@ impl App {
         self.refresh_title();
     }
 
+    fn history_back(&mut self) {
+        let focused = self.focused_pane();
+        if let Some(view) = self.views.iter().find(|v| v.pane == focused) {
+            let can = view.webview.can_go_back();
+            if can {
+                view.webview.go_back(1);
+            }
+            log(&format!("history back can={can} pane={}", focused.0));
+        }
+    }
+
+    fn history_forward(&mut self) {
+        let focused = self.focused_pane();
+        if let Some(view) = self.views.iter().find(|v| v.pane == focused) {
+            let can = view.webview.can_go_forward();
+            if can {
+                view.webview.go_forward(1);
+            }
+            log(&format!("history forward can={can} pane={}", focused.0));
+        }
+    }
+
+    fn reload_focused(&mut self) {
+        let focused = self.focused_pane();
+        if let Some(view) = self.views.iter().find(|v| v.pane == focused) {
+            view.delegate.complete.set(false);
+            view.delegate.saw_progress.set(false);
+            view.webview.reload();
+            log(&format!("reload pane={}", focused.0));
+        }
+    }
+
     fn open_address(&mut self) {
         self.mode = InputMode::Address(String::new());
         self.refresh_title();
@@ -1503,6 +1607,8 @@ impl App {
     fn execute_command(&mut self, id: &str) {
         match id {
             "cmd:address" => self.open_address(),
+            "cmd:back" => self.history_back(),
+            "cmd:forward" => self.history_forward(),
             "cmd:find" => {
                 let _ = self.session.apply_action(Action::OpenFind);
                 self.mode = InputMode::Find(String::new());
@@ -1512,10 +1618,7 @@ impl App {
             "cmd:split-h" => self.apply_action(Action::SplitHorizontal, "palette:split-h"),
             "cmd:split-v" => self.apply_action(Action::SplitVertical, "palette:split-v"),
             "cmd:close" => self.apply_action(Action::ClosePane, "palette:close"),
-            "cmd:reload" => {
-                let u = self.current_url.clone();
-                self.navigate(&u);
-            }
+            "cmd:reload" => self.reload_focused(),
             "cmd:save" => self.save_workspace(),
             "cmd:quit" => {
                 log("palette -> quit");
@@ -1710,6 +1813,27 @@ impl App {
             return;
         }
         if !repeat {
+            if self.modifiers.alt_key() {
+                match &key {
+                    Key::Named(NamedKey::ArrowLeft) => {
+                        self.history_back();
+                        return;
+                    }
+                    Key::Named(NamedKey::ArrowRight) => {
+                        self.history_forward();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if self.modifiers.control_key() && !self.modifiers.shift_key() {
+                if let Key::Character(c) = &key {
+                    if c.eq_ignore_ascii_case("r") {
+                        self.reload_focused();
+                        return;
+                    }
+                }
+            }
             if let Some(chord) = self.chord(&key) {
                 if chord == "Ctrl+L" {
                     self.open_address();
@@ -1866,10 +1990,10 @@ impl App {
             .presenter
             .as_ref()
             .map(|p| p.size())
-            .unwrap_or((WIDTH as i32, HEIGHT as i32));
+            .unwrap_or((self.canvas_w as i32, self.canvas_h as i32));
         (
-            px * WIDTH as f64 / ww.max(1) as f64,
-            py * HEIGHT as f64 / wh.max(1) as f64,
+            px * self.canvas_w as f64 / ww.max(1) as f64,
+            py * self.canvas_h as f64 / wh.max(1) as f64,
         )
     }
 
@@ -2121,8 +2245,10 @@ impl App {
     }
 
     fn readback_composite(&mut self) {
+        let cw = self.canvas_w;
+        let ch = self.canvas_h;
         let layout = self.session.layout();
-        let mut buf = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        let mut buf = vec![0u8; (cw * ch * 4) as usize];
         for px in buf.chunks_exact_mut(4) {
             px[3] = 255;
         }
@@ -2146,10 +2272,9 @@ impl App {
             let raw = img.as_raw();
             let sw = w as usize;
             let sh = h as usize;
-
             for row in 0..sh {
                 let dy = y0 + row as i32;
-                if dy < 0 || dy >= HEIGHT as i32 {
+                if dy < 0 || dy >= ch as i32 {
                     continue;
                 }
                 let src_start = row * sw * 4;
@@ -2157,13 +2282,13 @@ impl App {
                     break;
                 }
                 let dx0 = x0.max(0);
-                let dx1 = (x0 + sw as i32).min(WIDTH as i32);
+                let dx1 = (x0 + sw as i32).min(cw as i32);
                 let copy_len = ((dx1 - dx0) * 4) as usize;
                 if copy_len == 0 {
                     continue;
                 }
                 let src_off = ((dx0 - x0) * 4) as usize;
-                let dst_off = ((dy as usize) * WIDTH as usize + dx0 as usize) * 4;
+                let dst_off = ((dy as usize) * cw as usize + dx0 as usize) * 4;
                 buf[dst_off..dst_off + copy_len]
                     .copy_from_slice(&raw[src_start + src_off..src_start + src_off + copy_len]);
             }
@@ -2205,20 +2330,22 @@ impl App {
             let (pr, pb, pbright, ptotal) = presenter.present(&buf);
             self.present_frames = presenter.present_frames;
             let (ww, wh) = presenter.size();
+            let (pcw, pch) = presenter.canvas_size();
             let sig = (ww, wh, pr > 0, pb > 0);
             if self.present_sig != Some(sig) || presenter.present_frames == 1 {
                 self.present_sig = Some(sig);
                 log(&format!(
                     "present frames={} size={}x{} canvas={}x{} red={} blue={} bright={} total={}",
-                    presenter.present_frames, ww, wh, WIDTH, HEIGHT, pr, pb, pbright, ptotal
+                    presenter.present_frames, ww, wh, pcw, pch, pr, pb, pbright, ptotal
                 ));
             }
         }
     }
 
     fn draw_ui_overlay(&self, buf: &mut [u8]) {
-        let ui_w = WIDTH as usize;
-        let ui_h = HEIGHT as usize;
+        let ui_w = self.canvas_w as usize;
+        let ui_h = self.canvas_h as usize;
+        let s = self.ui_scale as f32;
         let fonts = self.fonts.clone();
         if let Some((_, r)) = self.find_rect {
             let rx = r.x.round() as i32;
@@ -2237,7 +2364,7 @@ impl App {
             );
             fill_rect(buf, ui_w, ui_h, rx, ry, rw, rh, (255, 235, 59, 80));
         }
-        let bar_h = 18;
+        let bar_h = (18.0 * s) as i32;
         let (mr, mg, mb) = match &self.mode {
             InputMode::Normal => (34, 38, 51),
             InputMode::Address(_) => (255, 140, 26),
@@ -2250,7 +2377,7 @@ impl App {
             ui_h,
             0,
             0,
-            WIDTH as i32,
+            self.canvas_w as i32,
             bar_h,
             (mr, mg, mb, 240),
         );
@@ -2275,10 +2402,10 @@ impl App {
             buf,
             ui_w,
             ui_h,
-            6.0,
-            2.0,
+            6.0 * s,
+            2.0 * s,
             &bar_text,
-            13.0,
+            13.0 * s,
             (255, 255, 255, 255),
         );
         let hud = format!(
@@ -2288,17 +2415,52 @@ impl App {
             self.frames,
             self.focused_pane().0
         );
-        let hud_w = hud.chars().count() as f32 * 6.2;
+        let hud_w = hud.chars().count() as f32 * 6.2 * s;
         fonts.draw_text(
             buf,
             ui_w,
             ui_h,
-            WIDTH as f32 - hud_w - 6.0,
-            3.0,
+            self.canvas_w as f32 - hud_w - 6.0 * s,
+            3.0 * s,
             &hud,
-            11.0,
+            11.0 * s,
             (230, 235, 245, 255),
         );
+        if let Some(status) = self
+            .views
+            .iter()
+            .find(|v| v.pane == self.focused_pane())
+            .and_then(|v| v.webview.status_text())
+        {
+            if !status.is_empty() {
+                let sb_h = (16.0 * s) as i32;
+                let sy = self.canvas_h as i32 - sb_h;
+                fill_rect(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    0,
+                    sy,
+                    self.canvas_w as i32,
+                    sb_h,
+                    (28, 30, 38, 235),
+                );
+                let mut short: String = status.chars().take(110).collect();
+                if status.chars().count() > 110 {
+                    short.push_str("...");
+                }
+                fonts.draw_text(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    6.0 * s,
+                    sy as f32 + 1.0 * s,
+                    &short,
+                    11.0 * s,
+                    (200, 220, 255, 255),
+                );
+            }
+        }
         if let InputMode::Palette = self.mode {
             let results = self.session.palette.results();
             let selected = self
@@ -2306,7 +2468,8 @@ impl App {
                 .palette
                 .selected()
                 .map(|e| e.session_id.clone());
-            let mut y = 20.0f32;
+            let row_h = (18.0 * s) as i32;
+            let mut y = (20.0 * s) as i32;
             for e in results.iter().take(8) {
                 let is_sel = selected.as_deref() == Some(e.session_id.as_str());
                 fill_rect(
@@ -2314,9 +2477,9 @@ impl App {
                     ui_w,
                     ui_h,
                     0,
-                    y as i32,
-                    WIDTH as i32,
-                    18,
+                    y,
+                    self.canvas_w as i32,
+                    row_h,
                     if is_sel {
                         (60, 70, 110, 235)
                     } else {
@@ -2328,17 +2491,17 @@ impl App {
                     buf,
                     ui_w,
                     ui_h,
-                    6.0,
-                    y + 2.0,
+                    6.0 * s,
+                    y as f32 + 2.0 * s,
                     &line,
-                    12.0,
+                    12.0 * s,
                     if is_sel {
                         (255, 230, 160, 255)
                     } else {
                         (220, 225, 235, 255)
                     },
                 );
-                y += 19.0;
+                y += row_h + 1;
             }
         }
     }
@@ -2512,6 +2675,21 @@ impl App {
                 }
             }
         }
+        if let Some(url) = self
+            .views
+            .iter()
+            .find(|v| v.pane == focused)
+            .and_then(|v| v.webview.url())
+        {
+            let s = url.to_string();
+            if !s.is_empty() && s != self.current_url {
+                self.current_url = s.clone();
+                if let Some(ps) = self.session.panes.iter_mut().find(|p| p.pane == focused) {
+                    ps.url = s.clone();
+                }
+                log(&format!("page url={s}"));
+            }
+        }
         if matches!(self.mode, InputMode::Normal) {
             let page_title = self
                 .views
@@ -2608,6 +2786,13 @@ impl ApplicationHandler for App {
                 Ok(w) => {
                     log(&format!("window created id={:?}", w.id()));
                     let _ = w.set_ime_allowed(true);
+                    self.ui_scale = (w.scale_factor() as f64).clamp(1.0, 3.0);
+                    log(&format!(
+                        "ui scale={} initial={}x{}",
+                        self.ui_scale,
+                        w.inner_size().width,
+                        w.inner_size().height
+                    ));
                     match WindowPresenter::new(&w, WIDTH, HEIGHT) {
                         Ok(p) => {
                             log(&format!(
@@ -2696,8 +2881,15 @@ impl ApplicationHandler for App {
             WindowEvent::MouseWheel { delta, .. } => self.handle_mouse_wheel(delta),
             WindowEvent::Ime(ime) => self.handle_ime(ime),
             WindowEvent::Resized(size) => {
-                if let Some(p) = self.presenter.as_mut() {
-                    p.resize(size.width, size.height);
+                if size.width > 0 && size.height > 0 {
+                    self.canvas_w = size.width;
+                    self.canvas_h = size.height;
+                    self.session.window =
+                        Rect::new(0.0, 0.0, size.width as f64, size.height as f64);
+                    if let Some(p) = self.presenter.as_mut() {
+                        p.resize(size.width, size.height);
+                    }
+                    self.sync_views();
                 }
             }
             WindowEvent::RedrawRequested => {

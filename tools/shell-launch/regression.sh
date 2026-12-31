@@ -67,7 +67,7 @@ export DISPLAY="$DISPLAY_NUM"
 unset WAYLAND_DISPLAY
 
 rm -f "$WS" "$LOG" "$LOG2"
-ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 18 --workspace "$WS")
+ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 22 --workspace "$WS")
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then
   ARGS+=(--mcp "$SHELL_LAUNCH_MCP" --bridge "${SHELL_LAUNCH_BRIDGE:-/root/g3/bin/servo-bridge}" --spool "${SHELL_LAUNCH_SPOOL:-/tmp/shell-launch-spool}")
 fi
@@ -127,6 +127,10 @@ sleep 0.8
 xdotool key Escape
 sleep 0.2
 
+# 窗口缩放 → 画布与窗格按新尺寸重排（1000x700）
+xdotool windowsize "$WID" 1000 700
+sleep 1.0
+
 # 命令面板 → Split Horizontal（2 窗格，新窗格获得焦点）
 xdotool key ctrl+shift+p
 sleep 0.3
@@ -168,6 +172,14 @@ xdotool type --delay 20 "127.0.0.1:$PORT/index.html"
 sleep 0.2
 xdotool key Return
 sleep 1.2
+
+# 历史后退 / 前进 / 重载（Alt+Left / Alt+Right / Ctrl+R）
+xdotool key alt+Left
+sleep 0.9
+xdotool key alt+Right
+sleep 0.9
+xdotool key ctrl+r
+sleep 0.9
 
 wait "$APP_PID"
 APP_EXIT=$?
@@ -216,6 +228,9 @@ check 'find query="needle-item" count=3 index=0'
 check 'find query="needle-item" count=3 index=1'
 check_re 'find query="needle-item" count=3 index=1 scrollY=[1-9][0-9]* rect=\([0-9]+,[0-9]+,[1-9][0-9]*,[1-9][0-9]*\)'
 check "find cancel"
+check_re 'presenter resized physical=1000x700 canvas=1000x700'
+check "view resized pane=1 size=1000x700"
+check_re 'present frames=[0-9]+ size=1000x700 canvas=1000x700 red=0 blue=[0-9]+ bright=[1-9][0-9]* total=700000'
 check "palette open"
 check "palette exec cmd:split-h"
 check "view created pane=2"
@@ -225,11 +240,14 @@ check "key Alt+H -> FocusLeft ok=true"
 check_re 'key Ctrl\+Shift\+W -> ClosePane ok=true panes=2'
 check "navigate url=http://127.0.0.1:$PORT/blue.html"
 check "navigate url=http://127.0.0.1:$PORT/red.html"
-check_re 'composite views=2 panes=2 composited=2 pixels=480000 non_blank=[1-9][0-9]* red=[1-9][0-9]* blue=[1-9][0-9]*'
-check_re 'present frames=[0-9]+ size=800x600 canvas=800x600 red=[1-9][0-9]* blue=[1-9][0-9]* bright=[1-9][0-9]* total=480000'
+check_re 'composite views=2 panes=2 composited=2 pixels=700000 non_blank=[1-9][0-9]* red=[1-9][0-9]* blue=[1-9][0-9]*'
+check_re 'present frames=[0-9]+ size=1000x700 canvas=1000x700 red=[1-9][0-9]* blue=[1-9][0-9]* bright=[1-9][0-9]* total=700000'
 check "navigate url=http://127.0.0.1:$PORT/index.html"
+check "history back can=true"
+check "history forward can=true"
+check_re 'reload pane=[0-9]+'
 check "workspace saved"
-check_re '^\[shell-launch\] frames=[0-9]+ fences_ok=[0-9]+ gl_fences_ok=[0-9]+ panes=2 views=2 focused=[0-9]+ active_surfaces=2 pixels=480000 non_blank=[1-9][0-9]* red=[0-9]+ blue=[0-9]+ complete=true .* find=needle-item=3 .* present=[1-9][0-9]* exit=0$'
+check_re '^\[shell-launch\] frames=[0-9]+ fences_ok=[0-9]+ gl_fences_ok=[0-9]+ panes=2 views=2 focused=[0-9]+ active_surfaces=2 pixels=700000 non_blank=[1-9][0-9]* red=[0-9]+ blue=[0-9]+ complete=true .* find=needle-item=3 .* present=[1-9][0-9]* exit=0$'
 check "fences_ok="
 
 check2 "workspace restored"

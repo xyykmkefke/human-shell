@@ -181,9 +181,9 @@ cargo build -j 2 --offline --config "patch.crates-io.servo.path='D:/capy-build/g
 
 **参考的先进经验**：① Servo 官方 `components/servo/examples/winit_minimal.rs` 的嵌入范式（`WindowRenderingContext` 绑定 winit 窗口、`webview.paint()` + `RenderingContext::present()` 上屏、`webview.notify_input_event(InputEvent::MouseMove/MouseButton/Wheel/Keyboard/Ime)` 逐事件转发）；② 本仓 `tools/winit-smoke` 的 `DockRenderer`（surfman `SurfaceType::Widget` + 原生窗口句柄 + `present_bound_surface` 在 WSL2 Xvfb 与 Windows WGL 均实跑通过）与 `tools/shell-servo-smoke` 的 `CompositeTarget`（纹理 + FBO + `glBlitFramebuffer`）；③ CEF/Electron OSR 的通行架构（离屏渲染 → 合成 → present 到宿主窗口，输入事件由宿主按坐标转发）。据此把 `shell-launch` 从「离屏回读验证版」推进到「窗口里真正能看到、能点击/滚动/输入」：
 
-- **上屏（`WindowPresenter`）**：用 winit 窗口句柄经 `connection.create_native_widget_from_window_handle` 创建 surfman `SurfaceType::Widget` 上下文；创建 800×600 RGBA8 画布纹理 + FBO。每帧 `present(buf)`：行翻转 → `glTexSubImage2D` → `glBlitFramebuffer(0,0,800,600 → 0,0,win_w,win_h, LINEAR)` 铺满窗口 → 从窗口默认帧缓冲 `glReadPixels` 统计 red/blue/bright（证明实际画到窗口上的像素）→ `present_bound_surface` swap。`WindowEvent::Resized` 走 `resize_bound_surface` 同步窗口物理尺寸；逻辑画布固定 800×600，输入坐标按 `win_w/800, win_h/600` 映射（1.5× DPI / 任意窗口尺寸均可）。日志 `presenter ready size=…`、`present frames=… size=WxH canvas=800x600 red=… blue=… bright=… total=…`（首帧与红/蓝存在性/尺寸变化时记一行）。
+- **上屏（`WindowPresenter`）**：用 winit 窗口句柄经 `connection.create_native_widget_from_window_handle` 创建 surfman `SurfaceType::Widget` 上下文；创建 800×600 RGBA8 画布纹理 + FBO。每帧 `present(buf)`：行翻转 → `glTexSubImage2D` → `glBlitFramebuffer(0,0,800,600 → 0,0,win_w,win_h, LINEAR)` 铺满窗口 → 从窗口默认帧缓冲 `glReadPixels` 统计 red/blue/bright（证明实际画到窗口上的像素）→ `present_bound_surface` swap。`WindowEvent::Resized` 走 `resize_bound_surface` 同步窗口物理尺寸并重建画布纹理/FBO（§4.5 起逻辑画布=窗口物理像素、窗格按新尺寸重排；§4.4 当时为固定 800×600 画布 blit 缩放）。日志 `presenter ready size=…`、`present frames=… size=WxH canvas=WxH red=… blue=… bright=… total=…`（首帧与红/蓝存在性/尺寸变化时记一行）。
 - **输入路由**：`CursorMoved` → `session.layout()` 命中窗格 + `PaneTransform::window_to_device`（三段式坐标 S1）→ `InputEvent::MouseMove`（离开旧窗格补 `MouseLeftViewport`）；`MouseInput` → 按下时 `ShellSession::focus(pane)`（同步各 WebView `set_focused`）+ `MouseButton Down/Up`；`MouseWheel` → `WheelEvent`（`LineDelta×76`/`DeltaLine` 或 `PixelDelta`）；Normal 模式键盘先走应用 chord（`Ctrl+L`/`Ctrl+Shift+*`/`Alt+*`），其余把 winit `Key` 映射为 servo `Key`/`Code`/`Modifiers` 发 `Keyboard Down/Up` 给聚焦 WebView；IME `Commit`/`Disabled` → `InputEvent::Ime`（窗口 `set_ime_allowed(true)`）。
-- **文字 UI**：新增 `ab_glyph 0.2`（已在 lockfile 中，离线可用）+ 系统字体（Windows `consola.ttf`/`segoeui.ttf`/`arial.ttf`/`msyh.ttc`，Linux `DejaVuSans.ttf`/`NotoSansCJK`，可用 `SHELL_LAUNCH_FONT` 覆盖）；`UiFonts::draw_text` 把字形轮廓光栅化并 alpha 混合进 800×600 合成缓冲。顶部 18px 模式色条上绘制真实文字：Normal 显示 `NORMAL <url>`，Address/Find/Palette 显示输入框文本与提示，右侧 HUD `panes=… views=… frames=… focused=…`；命令面板展开 8 条结果（选中高亮）。
+- **文字 UI**：新增 `ab_glyph 0.2`（已在 lockfile 中，离线可用）+ 系统字体（Windows `consola.ttf`/`segoeui.ttf`/`arial.ttf`/`msyh.ttc`，Linux `DejaVuSans.ttf`/`NotoSansCJK`，可用 `SHELL_LAUNCH_FONT` 覆盖）；`UiFonts::draw_text` 把字形轮廓光栅化并 alpha 混合进 800×600 合成缓冲。顶部 18px 模式色条上绘制真实文字：Normal 显示 `NORMAL <url>`，Address/Find/Palette 显示输入框文本与提示，右侧 HUD `panes=… views=… frames=… focused=…`；命令面板展开结果列表（选中高亮；§4.5 起共 10 条命令，含 `cmd:back`/`cmd:forward`）。
 - **查找高亮**：`FIND_JS` 把当前命中文本节点用 `<mark id="__shellFindMark" style="background:#ffe600;color:#111">` 包裹（页面内真实高亮，下一次查找先还原旧 mark 再包裹新命中），`scrollIntoView({block:'center'})`；第二次求值读取 mark 的 `getBoundingClientRect()` 与 `scrollY`，日志 `find query="…" count=N index=K scrollY=Y rect=(x,y,w,h)`；CPU 叠加层再按 pane 偏移画半透明黄框。
 - **Handoff Dock 自绘**：Dock 窗口同样接 `WindowPresenter::new(&dock_window, 360, 120)`，`draw_dock_canvas` 画深色背景 + 橙色左/顶条 + `HANDOFF DOCK` / `session: …` / 原因 / `[Enter] release auto-release Nms`；Dock 窗口 Enter 立即释放、Esc 走 `escape_to_external` 并释放；日志 `dock presenter ready size=… canvas=360x120`、`dock present size=360x120 canvas=360x120 highlight_pixels=2651 total_pixels=43200 bright=148`。
 
@@ -207,7 +207,40 @@ cargo build -j 2 --offline --config "patch.crates-io.servo.path='D:/capy-build/g
 
 **Windows 原生**：`example.com` → `presenter ready` + `present frames=1 size=800x600 canvas=800x600 bright=466188 total=480000`、`frames=1980 … complete=true title="Example Domain" present=204 exit=0`；红/蓝两窗格工作区 → `present frames=4 size=800x600 canvas=800x600 red=232800 blue=232800 bright=1067 total=480000`、`frames=2720 … panes=2 views=2 red=240000 blue=240000 present=276 exit=0`；窗口实拍见 `screenshots/03-shell-launch-windows-multipane.png`（左红右蓝两个窗格 + 顶栏 `NORMAL data:…` 文字 + 右侧 HUD `panes=2 views=2 frames=1130 focused=1`）。
 
-**仍未做**：多窗格仍是每窗格独立 WebView + CPU 拼接回读（未做跨上下文 GPU 零拷贝合成/共享纹理）；窗口 `Resized` 只缩放画布（未按新尺寸重排平铺比例）；无标签页/书签/历史 UI；输入法只接了 Commit/Disabled（未接预编辑文本与候选框定位，自动化回归未覆盖 IME）；鼠标拖选文本/右键菜单/权限条未接；Windows 侧输入未自动化验证（Xvfb 回归覆盖）。
+**仍未做**：多窗格仍是每窗格独立 WebView + CPU 拼接回读（未做跨上下文 GPU 零拷贝合成/共享纹理）；窗口缩放重排与历史导航已在 §4.5 补上；无标签页/书签/历史 UI；输入法只接了 Commit/Disabled（未接预编辑文本与候选框定位，自动化回归未覆盖 IME）；鼠标拖选文本/右键菜单/权限条未接；Windows 侧输入未自动化验证（Xvfb 回归覆盖）。
+
+## 4.5 动态画布 + 窗口缩放重排 + 历史/重载 + 悬停状态栏（2026-12-31 续）
+
+**背景**：§4.4 的逻辑画布固定 800×600，窗口缩放只做 blit 缩放，窗格不会按新尺寸重排；也没有后退/前进/重载键位。本轮把 `shell-launch` 往日常浏览器入口再推一步：
+
+- **动态画布**：`App` 新增 `canvas_w/canvas_h/ui_scale`（`resumed` 取 `window.scale_factor().clamp(1.0,3.0)`，日志 `ui scale=1.5 initial=800x600`）；`WindowEvent::Resized` 更新画布尺寸与 `session.window`，`WindowPresenter::resize` 重建纹理/FBO 并 `resize_bound_surface`（日志 `presenter resized physical=WxH canvas=WxH`），`sync_views()` 把每个窗格 `webview.resize` 到新平铺 rect（日志 `view resized pane=… size=WxH`）；`readback_composite`/`draw_ui_overlay`/输入坐标映射全部改用动态画布与 `ui_scale`（顶栏/面板/状态栏字号与高度按 `ui_scale` 缩放）。
+- **缩放后重绘修复**：`HeadlessTileContext::resize` 原先调用 `resize_bound_surface`，对 surfman `SurfaceType::Generic` 在 WSL 报 `NoWidgetAttached`（上下文尺寸不变、旧帧被拉伸）、在 Windows 返回成功但不真正重绘（旧 400×600 内容留在左上角）。改为 `unbind_surface_from_context` → `destroy_surface` → 按新尺寸 `create_surface(Generic)` → `bind_surface_to_context` → `make_context_current` 重建离屏 surface，并让 `webview.resize` 驱动 Servo 的 `set_needs_repaint(Resize)`；缩放后现有页面会按新尺寸完整重绘（WSL 单页 1000×700 `non_blank=699311 red=699109`；Windows 两窗格 1478×994 `non_blank=1469132 red=734566 blue=734566`）。
+- **历史后退/前进/重载**：`history_back()`/`history_forward()`/`reload_focused()` 调用聚焦 WebView 的 `can_go_back`/`go_back(1)`、`can_go_forward`/`go_forward(1)`、`reload()`，日志 `history back can=… pane=…`、`history forward can=… pane=…`、`reload pane=…`；Normal 模式新增 `Alt+Left`/`Alt+Right`/`Ctrl+R` chord，命令面板新增 `cmd:back`/`cmd:forward`（共 10 条命令）并把 `cmd:reload` 改走 `reload_focused()`；`step()` 检测聚焦 WebView `url()` 变化同步 `current_url`/pane.url（日志 `page url=…`）。
+- **悬停状态栏**：聚焦 WebView `status_text()` 非空时，在合成缓冲底部绘制 16×`ui_scale` 高的深色条与链接 URL 文本。
+
+**验证（WSL2 Xvfb 普通 + MCP 两模式均 `LAUNCH_REGRESSION_EXIT=0`）**：
+
+```text
+[shell-launch] ui scale=1.0 initial=800x600
+[shell-launch] presenter resized physical=1000x700 canvas=1000x700
+[shell-launch] view resized pane=1 size=1000x700
+[shell-launch] present frames=215 size=1000x700 canvas=1000x700 red=0 blue=0 bright=679545 total=700000
+[shell-launch] view resized pane=1 size=500x700
+[shell-launch] composite views=2 panes=2 composited=2 pixels=700000 non_blank=… red=337970 blue=339886
+[shell-launch] present frames=471 size=1000x700 canvas=1000x700 red=337970 blue=339886 bright=2152 total=700000
+[shell-launch] history back can=true pane=1
+[shell-launch] page url=http://127.0.0.1:8796/index.html
+[shell-launch] history forward can=true pane=1
+[shell-launch] page url=http://127.0.0.1:8796/red.html
+[shell-launch] reload pane=1
+[shell-launch] frames=… panes=2 views=2 focused=1 active_surfaces=2 pixels=700000 … present=… exit=0
+```
+
+手动脚本（`/tmp/manual-resize-repaint.log`）：红页 800×600 → `windowsize 1000 700` → `present … red=699109 total=700000`；`/tmp/manual-resize.log` 地址栏导航 index→red、`Alt+Left` 回 index、`Alt+Right` 回 red、`Ctrl+R` 重载 `exit=0`。
+
+**Windows 原生（`MoveWindow` 实时缩放）**：两窗格工作区启动 → `presenter resized physical=1898x1115` → `800x600` → 红/蓝 `red=229200 blue=229200`；`MoveWindow(1000,700)`（1.5× DPI → 物理 1478×994）→ `presenter resized physical=1478x994 canvas=1478x994`、`view resized pane=1/2 size=739x994`、`present frames=41 size=1478x994 canvas=1478x994`、`frames=1520 … pixels=1469132 non_blank=1469132 red=734566 blue=734566 exit=0`；`example.com` 复跑 `presenter resized physical=1898x1115` → `800x600`、`frames=3011 … title="Example Domain" exit=0`。
+
+**仍未做**：多窗格仍是每窗格独立 WebView + CPU 拼接回读（未做跨上下文 GPU 零拷贝合成/共享纹理）；无标签页/书签/历史 UI（只有键盘/命令面板后退前进）；输入法只接 Commit/Disabled（未接预编辑文本与候选框定位，回归未覆盖 IME）；鼠标拖选文本/右键菜单/权限条未接；Windows 侧键盘输入未自动化验证（Xvfb 回归覆盖）。
 
 ## 5. 风险
 
@@ -215,4 +248,4 @@ cargo build -j 2 --offline --config "patch.crates-io.servo.path='D:/capy-build/g
 - **文字 UI**：顶栏/查找/面板/Dock 已用 `ab_glyph` + 系统字体渲染真实文字；中文依赖系统 CJK 字体（Windows `msyh.ttc`、Linux NotoSansCJK，缺失时回退 `?`）；输入框只做单行、无光标闪烁/选区编辑。
 - **输入法**：`Ctrl+L` 地址栏先只接受 ASCII 键盘输入；IME 走 `shell-ime` 的既有状态机（M2 之后再接）。
 - **构建成本**：新 tool 会新增一份 winit/surfman 编译；WSL 复用 `/root/g0c/target-linux` 与 `/root/g0c/servo` 补丁源（`CARGO_TARGET_DIR=/root/g0c/target-linux cargo build --offline --config 'patch.crates-io.servo.path="/root/g0c/servo/components/servo"'`）。Windows 原生（M5）已打通：源码在 `D:/capy-build/g0-fork/servo`（v0.9.0 tarball + 全套 gate 补丁，与 WSL fork 一致），构建脚本 `C:\tmp\build-shell-launch-win.ps1`（vcvars64 + `CARGO_TARGET_DIR=D:/capy-build/servo-target` + `MOZJS_ARCHIVE=D:/capy-build/mozjs-archive/libmozjs-x86_64-pc-windows-msvc.tar.gz`），源码副本 `D:/capy-build/hs-win`（避开中文路径）；增量编译 shell-launch 约 10–20s，依赖/补丁变更时全量约 15–20 分钟。
-- **窗口尺寸与 DPI**：逻辑合成画布固定 800×600，窗口用 `PhysicalSize::new(800, 600)` 创建；`WindowEvent::Resized` 交给 `WindowPresenter::resize`（surfman `resize_bound_surface`）同步窗口物理尺寸，`glBlitFramebuffer` 把 800×600 画布缩放到窗口物理尺寸（Windows 1.5× DPI 实测 `present size=800x600`，早期 WGL Generic surface resize 不同步的半屏问题已因改用 widget surface + 固定画布 blit 而消失）。窗口缩放不会重排平铺比例（仍按 800×600 逻辑坐标布局）。
+- **窗口尺寸与 DPI**：§4.5 起逻辑画布=窗口物理像素，`WindowEvent::Resized` 重建 `WindowPresenter` 纹理/FBO 与各窗格离屏 surface、按新尺寸重排平铺 rect 并触发 Servo 重绘；`ui_scale` 取 `scale_factor().clamp(1.0,3.0)` 缩放顶栏/HUD/面板/状态栏文字（Windows 1.5× DPI 实测 `ui scale=1.5`、`presenter resized physical=1478x994 canvas=1478x994`、两窗格重绘 `red=734566 blue=734566`）。`HeadlessTileContext::resize` 必须重建 `SurfaceType::Generic` surface（`resize_bound_surface` 对 Generic 不可用）；窗格尺寸变化会触发一次 Servo relayout+repaint，极端频繁拖拽缩放时可能有短暂旧帧。

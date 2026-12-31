@@ -4,9 +4,14 @@ human-shell · 去标签化零拷贝原生桌面工作台与宿主外壳（项�
 
 ## Unreleased
 
+### Features
+
+- 新增日常入口 `tools/shell-launch`（M1）：`shell-launch [url] [--frames N] [--seconds S] [--title TEXT]` 创建真实 winit 窗口，`ShellSession` 单窗格 + 进程内 Servo `RenderingContext` 渲染页面、窗口标题跟随页面标题、GL Fence 与像素回读，自动退出模式输出 `[shell-launch] frames=… non_blank=… red=… complete=… title=… load_status=… exit=…`。WSL2 Xvfb 实跑：`https://example.com/` → `frames=15620 non_blank=479931 complete=true title="Example Domain" load_status="Complete" exit=0`；红色 data 页 → `red=477555 exit=0`。设计见 `docs/DAILY_DRIVER.md`（M2–M5 待做）。
+
 ### CI
 
 - 新增 `windows-tests.yml`（Windows `cargo test --workspace --locked`）与 `audit.yml`（`cargo audit`）；首次运行均 success。
+- 新增 `coverage.yml`（`cargo llvm-cov --workspace --locked`，上传 `lcov.info`）与 `release.yml`（tag `v*` 构建 `winit-smoke.exe` 并挂到 GitHub Release）。
 
 ### Docs
 

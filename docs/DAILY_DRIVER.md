@@ -35,7 +35,7 @@ tools/shell-launch/            # 新独立 workspace（与 winit-smoke / shell-s
 | M2 ✅ | 地址栏（`Ctrl+L`）+ 导航 + 页内查找（`Ctrl+F`）+ 命令面板（`Ctrl+Shift+P`） | `tools/shell-launch/regression.sh`（Xvfb + xdotool）：`LAUNCH_REGRESSION_EXIT=0`（`address open`、`find query="find-target" matches=1`、`palette open`、`palette exec cmd:split-h`、`navigate url=http://127.0.0.1:…`） |
 | M3 ✅ | 平铺（`Ctrl+Shift+H/V`、`Alt+H/J/K/L`）+ 工作区持久化（`--workspace`） | 回归脚本重启同一 `workspace.json`：`workspace roundtrip (panes=3 focused=3)`，`workspace restored`；键位 `SplitVertical` / `FocusLeft` / `ClosePane` 均 `ok=true` |
 | M4 ✅ | Handoff Dock 接管 + `handoff.release` + 外部逃生舱 | 回归脚本 MCP 模式：`mcp agent navigate blocked: -32007` → `dock window created id=… session=agent-a7-s1` → `dock release action=…` → `handoff.release released=true was_suspended=true owner="human"` → `session.list … restored=true`；`LAUNCH_REGRESSION_EXIT=0` |
-| M5 ◑ | Windows 原生 WGL 实跑 + README 用法 | 待验证（Windows 侧缺 servo 源码/构建环境，见 §5） |
+| M5 ◑ | Windows 原生 WGL 实跑 + README 用法 | 未完成：Windows 侧原 `C:/tmp/g0-fork/servo` 已不存在，本轮尝试从 WSL 复制 servo 源码到 `D:/capy-build/g0-fork/servo`（1.7G，其中 `tests/wpt` 1.3G），WSL↔NTFS 9p 复制过慢（30 分钟仅 ~0.9G，且删除 `tests/wpt` 也超时）已中止；需在 Windows 侧重新 clone servo v0.9.0 + gate 补丁后 `cargo build --offline --config "patch.crates-io.servo.path='D:/capy-build/g0-fork/servo/components/servo'"` 再跑；Windows 原生窗口层已有 `winit-smoke.exe` 实跑记录 |
 
 ## 4. M1 实跑记录（2026-12-31，WSL2 Xvfb）
 
@@ -127,4 +127,4 @@ M4 日志摘要：
 - **渲染接线**：`HeadlessTileContext` + `RenderingContext` 在离屏合成面渲染页面并回读；平铺（M3）目前只在 `ShellSession` 层维护窗格树/焦点/布局并持久化，窗口内只渲染当前活动 WebView（多窗格各自独立 WebView 渲染留待后续）。
 - **文字 UI**：顶栏用色条表示模式，输入内容显示在窗口标题与 stdout 日志，未做字形栅格化（无字体渲染器）；页内查找只统计命中数，不做滚动高亮。
 - **输入法**：`Ctrl+L` 地址栏先只接受 ASCII 键盘输入；IME 走 `shell-ime` 的既有状态机（M2 之后再接）。
-- **构建成本**：新 tool 会新增一份 winit/surfman 编译；WSL 复用 `/root/g0c/target-linux` 与 `/root/g0c/servo` 补丁源（`CARGO_TARGET_DIR=/root/g0c/target-linux cargo build --offline --config 'patch.crates-io.servo.path="/root/g0c/servo/components/servo"'`）。Windows 原生 WGL（M5）：Windows 侧原先的 `C:/tmp/g0-fork/servo` 源码已不存在，需重新准备 servo v0.9.0 源码（本轮从 WSL 复制到 `D:/capy-build/g0-fork/servo` 后尝试用 `D:/capy-build/servo-target` 构建）。
+- **构建成本**：新 tool 会新增一份 winit/surfman 编译；WSL 复用 `/root/g0c/target-linux` 与 `/root/g0c/servo` 补丁源（`CARGO_TARGET_DIR=/root/g0c/target-linux cargo build --offline --config 'patch.crates-io.servo.path="/root/g0c/servo/components/servo"'`）。Windows 原生 WGL（M5）：Windows 侧原先的 `C:/tmp/g0-fork/servo` 源码已不存在；本轮尝试从 WSL 复制 servo 源码到 `D:/capy-build/g0-fork/servo`，因 WSL↔NTFS 9p 复制 1.7G（含 `tests/wpt` 1.3G）过慢而中止（`D:/capy-build/g0-fork` 为部分副本，未用于构建）。后续需在 Windows 侧直接 clone servo v0.9.0 + gate 补丁到 `D:/capy-build/g0-fork/servo`，再 `cargo build --offline --config "patch.crates-io.servo.path='D:/capy-build/g0-fork/servo/components/servo'"`（`D:/capy-build/servo-target` 已有第三方依赖缓存）。

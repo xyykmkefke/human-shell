@@ -79,7 +79,7 @@ Windows 二进制：`D:/capy-build/winit-smoke-target/debug/winit-smoke.exe`、`
 | 门禁 / 探针 | 状态 | 证据 |
 | --- | --- | --- |
 | Gate 2 第 1 项 S1–S7、S9 | ✔ 本机已验证（WSL2 Xvfb + Windows 原生 WGL） | [`docs/gate2-探针清单.md`](docs/gate2-探针清单.md) |
-| Gate 2 第 1 项 S8 | ◑ Linux `fcitx5` + `ibus` 通过；macOS 原生拼音待对应平台 | [`docs/gate2-探针清单.md`](docs/gate2-探针清单.md) |
+| Gate 2 第 1 项 S8 | ◑ Linux `fcitx5` + `ibus` 通过；macOS 原生拼音 —— **macOS 已搁置（2026-12-31 决定：本项目暂不适配 macOS）** | [`docs/gate2-探针清单.md`](docs/gate2-探针清单.md) |
 | Gate 3 D1–D14 | ☑ 本机已验证（WSL2 Xvfb + Windows 原生） | [`docs/gate3-探针清单.md`](docs/gate3-探针清单.md) |
 
 - **测试规模**：`cargo test --workspace` 34 passed（shell-app 6、shell-compositor 3、shell-hud 8、shell-ime 5、shell-tiling 8、shell-widgets 4；含 `hud_state_snapshot`、`widgets_state_snapshot`、`command_palette_filtering_order_and_wrap`、`handoff_dock_multi_entry_state_snapshot` 确定性状态快照/过滤测试）；Windows 与 WSL2 Linux 一致。
@@ -88,7 +88,7 @@ Windows 二进制：`D:/capy-build/winit-smoke-target/debug/winit-smoke.exe`、`
 
 ## 未做与边界
 
-- macOS 原生拼音（无 macOS 环境；S8 其余 Linux 部分已通过）。
+- **macOS 已搁置（2026-12-31 决定：本项目暂不适配 macOS）**：原生拼音等 macOS 项不再跟进（S8 Linux 部分已通过）。
 - 真实 GPU 硬件上的合成验证仅在 Windows 原生 WGL（surfman 真实驱动）实跑；WSL2 Xvfb 为 llvmpipe 软件 GL。
 - `cargo fmt --all -- --check` 0 差异、`cargo clippy --workspace --all-targets` 0 警告（`FindState::next` 改名 `next_match`）；CI 已加 `cargo fmt --check` 步骤。
 - 上游 Servo 0.9 无下载子系统、无 find-in-page API（见立项书 2.3），为 fork 新增工作项。

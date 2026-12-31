@@ -11,7 +11,11 @@ human-shell · 去标签化零拷贝原生桌面工作台与宿主外壳（项�
   - M2：输入模式 `Normal/Address/Find/Palette`；`Ctrl+L` 地址栏（无 scheme 的 localhost/127.0.0.1 补 `http://`，其余补 `https://`，Enter 导航）、`Ctrl+F` 页内查找（JS 统计 `document.body.innerText` 命中数）、`Ctrl+Shift+P` 命令面板（8 命令 + 模糊过滤/上下选择/回车执行）；4px 模式色条顶栏（普通深灰 / 地址栏橙 / 查找青 / 面板紫），输入文本显示在窗口标题；文本模式中全局 chord 仍生效。
   - M3：平铺键位（`Ctrl+Shift+H/V/W`、`Alt+H/J/K/L`、`Ctrl+Shift+=/-`）经 `Keymap`/`ShellSession::apply_action` 驱动；`--workspace PATH` 启动 `load_workspace`、退出/保存命令写回 `workspace.json`（重启往返 `panes=3 focused=3`）。
   - M4：`--mcp/--bridge/--spool` 时后台线程经 `browserd-mcp` stdio JSON-RPC 驱动 `servo-bridge`：Agent 白名单 `docs.rs` 越域 `-32007` → `HandoffDock` 条目 + 独立 winit 浮窗 `Handoff Dock` → 自动 `release_handoff` → `handoff.release released=true was_suspended=true` → `session.list … restored=true`。
-  - 回归脚本 `tools/shell-launch/regression.sh`（Xvfb + xdotool）：M2+M3+M4 全 PASS，`LAUNCH_REGRESSION_EXIT=0`；`cargo fmt -- --check` 0 差异。M5（Windows 原生 WGL）待验证。设计/实跑记录见 `docs/DAILY_DRIVER.md`。
+  - 多窗格渲染：每个平铺窗格各自持有一个 Servo `WebView` + `HeadlessTileContext`（尺寸=平铺 rect），主画面按 layout 用 CPU 拼接各窗格回读（`composite views=… panes=… composited=… red=… blue=…`，布局/红蓝存在性变化时记一行）；fresh 启动复用初始窗格（1 窗格），分割/关闭/工作区恢复实时建删 WebView（`view created pane=…`）。
+  - 页内查找升级：JS `TreeWalker` 统计全部文本节点命中，`Range`/`Selection` 选中当前命中并 `scrollIntoView({block:'center'})`，Enter 循环下一个命中；日志 `find query="…" count=N index=K scrollY=Y`（实测 3 处命中 `index=0 scrollY=0` → Enter → `index=1 scrollY=949`）。
+  - 回归脚本 `tools/shell-launch/regression.sh`（Xvfb + xdotool）：M2+M3+M4 全 PASS，`LAUNCH_REGRESSION_EXIT=0`（3 命中查找滚动、红/蓝两页分屏 `composite views=2 … red=237428 blue=237286`、`view created pane=2/3`、`workspace roundtrip (panes=2 focused=1)`）；`cargo fmt -- --check` 0 差异。设计/实跑记录见 `docs/DAILY_DRIVER.md`。
+  - M5（Windows 原生 WGL）：Windows 侧用 servo v0.9.0 tarball（`d3c09dcb1`）+ 完整 gate 补丁链（与 WSL fork 33 个改动文件 md5 一致）+ `MOZJS_ARCHIVE` 预编译 Spidermonkey 构建出 `shell-launch.exe`（`D:/capy-build/servo-target/debug/shell-launch.exe`）；原生实跑 `https://example.com/` → `frames=4760 fences_ok=4761 gl_fences_ok=4761 panes=1 views=1 pixels=480000 non_blank=479564 complete=true title="Example Domain" load_status="Complete" exit=0`，红色 data 页 → `red=476118 complete=true exit=0`，红/蓝两窗格工作区恢复 → `views=2 composited=2 red=238400 blue=240000 panes=2 complete=true exit=0`。
+  - 跨平台 DPI：窗口改用 `PhysicalSize::new(800, 600)` 创建、离屏合成画布固定 800×600、忽略 `WindowEvent::Resized`（修复 Windows 1.5× 缩放下 surfman WGL surface resize 导致只合成半屏 240000 像素的问题）。
 
 ### CI
 

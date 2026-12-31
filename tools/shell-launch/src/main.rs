@@ -1400,6 +1400,7 @@ impl App {
             let raw = img.as_raw();
             let sw = w as usize;
             let sh = h as usize;
+
             for row in 0..sh {
                 let dy = y0 + row as i32;
                 if dy < 0 || dy >= HEIGHT as i32 {
@@ -1639,7 +1640,7 @@ impl ApplicationHandler for App {
                 .unwrap_or_else(|| "shell-launch".to_string());
             let attrs = Window::default_attributes()
                 .with_title(format!("{title} — shell-launch"))
-                .with_inner_size(LogicalSize::new(WIDTH as f64, HEIGHT as f64));
+                .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT));
             match event_loop.create_window(attrs) {
                 Ok(w) => {
                     log(&format!("window created id={:?}", w.id()));
@@ -1680,8 +1681,12 @@ impl ApplicationHandler for App {
                 ..
             } => self.on_key(logical_key, repeat),
             WindowEvent::Resized(size) => {
-                self.session.window = Rect::new(0.0, 0.0, size.width as f64, size.height as f64);
-                self.sync_views();
+                if (size.width, size.height) != (WIDTH, HEIGHT) && self.readback_count == 0 {
+                    log(&format!(
+                        "window resized physical={}x{} (offscreen canvas stays {WIDTH}x{HEIGHT})",
+                        size.width, size.height
+                    ));
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.frames += 1;

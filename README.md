@@ -41,7 +41,7 @@ human-shell/
 ├── tools/
 │   ├── winit-smoke/        # 真实 winit 窗口事件循环 smoke + regression.sh（键位/命令面板/Handoff Dock 回归）
 │   ├── shell-servo-smoke/  # S9 直接 RenderingContext 接线 + 真实 GL Fence + 4 窗格 GPU 合成 pass
-│   └── shell-launch/       # 日常入口 M1–M4：`shell-launch [url]` 真实窗口 + 地址栏/查找/命令面板 + 平铺/工作区 + Handoff Dock
+│   └── shell-launch/       # 日常入口 M1–M5：`shell-launch [url]` 真实窗口 + 每窗格独立 WebView 多窗格合成 + 查找滚动高亮 + 地址栏/命令面板 + 平铺/工作区 + Handoff Dock（Windows 原生 shell-launch.exe）
 ├── docs/
 │   ├── gate2-探针清单.md    # S1–S9 证据
 │   └── gate3-探针清单.md    # D1–D14 证据
@@ -55,8 +55,8 @@ human-shell/
 
 - **Gate 2 第 1 项（S1–S9）**：三段式坐标、平铺、IME 状态机、页内查找、`<select>` 浮层、逐 WebView 帧调度器、Keychain 来源绑定；S8 Linux `fcitx5`/`ibus`；S9 `tools/shell-servo-smoke`（真实 Servo `RenderingContext` 接线、真实 GL Fence、4 窗格 GPU 合成 pass）。
 - **Gate 3（D1–D14）**：`Handoff Dock` 接管/外部逃生舱、`Split & Delegate`、租约感知 `Cold-Evicted` 内存仲裁与背压、`CommandPalette` 模糊检索活跃/冷驱逐会话、`StyleSwitcher`、`TelemetryHud`、`ShellSession` 无头壳层接线、工作区保存/恢复、`tools/winit-smoke` 真实窗口事件循环 + 回归脚本。
-- **日常入口 M1–M4**：`tools/shell-launch`（`shell-launch [url] [--frames N] [--seconds S] [--title TEXT] [--workspace PATH] [--mcp PATH --bridge PATH --spool DIR]`：真实 winit 窗口 + `ShellSession` + 进程内 Servo `RenderingContext` 渲染页面；`Ctrl+L` 地址栏导航、`Ctrl+F` 页内查找计数、`Ctrl+Shift+P` 命令面板（8 命令）、平铺键位（`Ctrl+Shift+H/V/W`、`Alt+H/J/K/L`）、`--workspace` 工作区持久化、`--mcp`/`--bridge` Handoff Dock 接管闭环；4px 模式色条顶栏；回归 `tools/shell-launch/regression.sh` `LAUNCH_REGRESSION_EXIT=0`；设计/实跑见 [`docs/DAILY_DRIVER.md`](docs/DAILY_DRIVER.md)）。
-- **回归脚本**：`tools/winit-smoke/regression.sh`（Xvfb + xdotool，键位 `ctrl+shift+h/v`、`alt+h`、`ctrl+shift+p/w`；MCP 模式追加 `mcp navigate`、`handoff.release`、`restored=true`、`dock renderer frames=` 断言；两种模式 `REGRESSION_EXIT=0`）；`tools/shell-launch/regression.sh`（地址栏/查找/命令面板/平铺/工作区往返，MCP 模式追加 Handoff Dock；`LAUNCH_REGRESSION_EXIT=0`）。
+- **日常入口 M1–M5**：`tools/shell-launch`（`shell-launch [url] [--frames N] [--seconds S] [--title TEXT] [--workspace PATH] [--mcp PATH --bridge PATH --spool DIR]`：真实 winit 窗口 + `ShellSession` + **每窗格独立 Servo `WebView`/`HeadlessTileContext`**（按平铺 layout 用 CPU 拼接回读，`composite views=… panes=… composited=… red=… blue=…`）；`Ctrl+L` 地址栏导航、`Ctrl+F` 页内查找（`TreeWalker` 统计命中 + `Range`/`Selection` 选中 + `scrollIntoView` 滚动定位，Enter 循环下一个，`find query="…" count=N index=K scrollY=Y`）、`Ctrl+Shift+P` 命令面板（8 命令）、平铺键位（`Ctrl+Shift+H/V/W`、`Alt+H/J/K/L`）、`--workspace` 工作区持久化、`--mcp`/`--bridge` Handoff Dock 接管闭环；4px 模式色条顶栏；WSL2 Xvfb 回归 `LAUNCH_REGRESSION_EXIT=0`，Windows 原生 `shell-launch.exe` 实跑 `example.com` / 红色 data 页 / 红蓝两窗格工作区恢复；设计/实跑见 [`docs/DAILY_DRIVER.md`](docs/DAILY_DRIVER.md)）。
+- **回归脚本**：`tools/winit-smoke/regression.sh`（Xvfb + xdotool，键位 `ctrl+shift+h/v`、`alt+h`、`ctrl+shift+p/w`；MCP 模式追加 `mcp navigate`、`handoff.release`、`restored=true`、`dock renderer frames=` 断言；两种模式 `REGRESSION_EXIT=0`）；`tools/shell-launch/regression.sh`（3 处命中查找滚动、红/蓝两页分屏多窗格合成、每窗格 `view created pane=2/3`、地址栏/命令面板/平铺/工作区往返 `panes=2 focused=1`，MCP 模式追加 Handoff Dock；`LAUNCH_REGRESSION_EXIT=0`）。
 
 ## 快速开始
 
@@ -73,16 +73,19 @@ WINIT_SMOKE_SPOOL=/tmp/winit-smoke-spool ./regression.sh   # 追加 MCP / Handof
 # S9：直接 RenderingContext 接线 + GPU 合成 pass（WSL2 Xvfb / Windows 原生 WGL）
 cd tools/shell-servo-smoke && cargo run --offline
 
-# 日常入口（WSL2 Xvfb；需复用 servo 补丁源构建，见 docs/DAILY_DRIVER.md §4/§4.1）
+# 日常入口（WSL2 Xvfb；需复用 servo 补丁源构建，见 docs/DAILY_DRIVER.md §4/§4.1/§4.2）
 cd tools/shell-launch
 cargo build --offline --config 'patch.crates-io.servo.path="/root/g0c/servo/components/servo"'
 xvfb-run -a ../../../../target/debug/shell-launch https://example.com/ --frames 30 --seconds 15
-SHELL_LAUNCH_BIN=../../../../target/debug/shell-launch ./regression.sh            # M2+M3
+SHELL_LAUNCH_BIN=../../../../target/debug/shell-launch ./regression.sh            # M2+M3（含多窗格/查找滚动）
 SHELL_LAUNCH_BIN=../../../../target/debug/shell-launch \
 SHELL_LAUNCH_MCP=/root/g3/bin/browserd-mcp SHELL_LAUNCH_BRIDGE=/root/g3/bin/servo-bridge ./regression.sh   # +M4 Handoff Dock
+
+# 日常入口（Windows 原生 WGL，见 docs/DAILY_DRIVER.md §4.3）
+D:\capy-build\servo-target\debug\shell-launch.exe https://example.com/ --frames 30 --seconds 10
 ```
 
-Windows 二进制：`D:/capy-build/winit-smoke-target/debug/winit-smoke.exe`、`D:/capy-build/servo-target/debug/shell-servo-smoke.exe`（由 `C:\tmp\winit-smoke-win.bat`、`C:\tmp\shell-servo-smoke-win-nodebug.bat` 构建，target 在 D 盘）。
+Windows 二进制：`D:/capy-build/winit-smoke-target/debug/winit-smoke.exe`、`D:/capy-build/servo-target/debug/shell-servo-smoke.exe`、`D:/capy-build/servo-target/debug/shell-launch.exe`（`winit-smoke`/`shell-servo-smoke` 由 `C:\tmp\winit-smoke-win.bat`、`C:\tmp\shell-servo-smoke-win-nodebug.bat` 构建；`shell-launch.exe` 由 `C:\tmp\build-shell-launch-win.ps1` 用 `D:/capy-build/g0-fork/servo` 补丁源 + `MOZJS_ARCHIVE` 构建，target 在 D 盘）。
 
 ## 测试与验收
 
@@ -94,7 +97,7 @@ Windows 二进制：`D:/capy-build/winit-smoke-target/debug/winit-smoke.exe`、`
 
 - **测试规模**：`cargo test --workspace` 39 passed（shell-app 6、shell-compositor 3、shell-hud 8、shell-ime 5、shell-tiling 8、shell-widgets 4；含 `hud_state_snapshot`、`widgets_state_snapshot`、`command_palette_filtering_order_and_wrap`、`handoff_dock_multi_entry_state_snapshot` 确定性状态快照/过滤测试）；Windows 与 WSL2 Linux 一致。
 - **CI**：`linux-tests.yml`（`cargo test --workspace --locked` + `tools/winit-smoke` `cargo check --locked`）、`windows-tests.yml`、`macos-tests.yml`、`audit.yml`（`cargo audit`）、`coverage.yml`（`cargo llvm-cov --workspace --locked`，上传 `lcov.info`）、`release.yml`（tag `v*` 构建 `winit-smoke.exe` 并挂到 GitHub Release）。
-- **实跑记录**：`tools/winit-smoke`（WSL2 `frames=3113051 fences_ok=3113051`、Windows `frames=347168 fences_ok=347168`、`APP_EXIT=0`）；Windows + MCP + servo-bridge：`navigate title="Winit Shell E2E"`、13 节点、`password=[REDACTED]`、Handoff Dock `highlight_pixels=7440 total_pixels=97200`、`handoff.release released=true was_suspended=true`；`tools/shell-servo-smoke` 4 窗格 GPU 合成 pass 两次一致（`composite_red=119561 composite_green=120000 composite_blue=120000 composite_yellow=120000`、`gl_fences_ok=1161/1221`、`APP_EXIT=0`）；`tools/shell-launch`（WSL2 Xvfb）：M1 `https://example.com/` → `frames=15620 fences_ok=15620 gl_fences_ok=15620 pixels=480000 non_blank=479931 complete=true title="Example Domain" load_status="Complete" exit=0`，红色 data 页 → `red=477555 complete=true exit=0`；M2–M4 回归 `regression.sh` → `LAUNCH_REGRESSION_EXIT=0`（`find query="find-target" matches=1`、`palette exec cmd:split-h`、`workspace roundtrip (panes=3 focused=3)`、`dock window created`、`handoff.release released=true was_suspended=true`、`restored=true`）。
+- **实跑记录**：`tools/winit-smoke`（WSL2 `frames=3113051 fences_ok=3113051`、Windows `frames=347168 fences_ok=347168`、`APP_EXIT=0`）；Windows + MCP + servo-bridge：`navigate title="Winit Shell E2E"`、13 节点、`password=[REDACTED]`、Handoff Dock `highlight_pixels=7440 total_pixels=97200`、`handoff.release released=true was_suspended=true`；`tools/shell-servo-smoke` 4 窗格 GPU 合成 pass 两次一致（`composite_red=119561 composite_green=120000 composite_blue=120000 composite_yellow=120000`、`gl_fences_ok=1161/1221`、`APP_EXIT=0`）；`tools/shell-launch`（WSL2 Xvfb）：M1 `https://example.com/` → `frames=15620 fences_ok=15620 gl_fences_ok=15620 pixels=480000 non_blank=479931 complete=true title="Example Domain" load_status="Complete" exit=0`，红色 data 页 → `red=477555 complete=true exit=0`；多窗格 + 查找滚动升级后回归 `regression.sh` → `LAUNCH_REGRESSION_EXIT=0`（`find query="needle-item" count=3 index=0` → Enter → `index=1 scrollY=949`、`view created pane=2/3`、红/蓝两页分屏 `composite views=2 panes=2 composited=2 pixels=480000 non_blank=480000 red=237428 blue=237286`、`workspace roundtrip (panes=2 focused=1)`、`dock window created`、`handoff.release released=true was_suspended=true`、`restored=true`）；Windows 原生 `shell-launch.exe`：`example.com` → `frames=4760 fences_ok=4761 gl_fences_ok=4761 panes=1 views=1 pixels=480000 non_blank=479564 complete=true title="Example Domain" load_status="Complete" exit=0`，红色 data 页 → `red=476118 complete=true exit=0`，红/蓝两窗格工作区恢复 → `views=2 composited=2 red=238400 blue=240000 panes=2 complete=true exit=0`。
 
 ## 未做与边界
 

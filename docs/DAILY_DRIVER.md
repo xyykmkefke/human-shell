@@ -1,6 +1,6 @@
 # 日常入口（daily driver）设计：`tools/shell-launch`
 
-> 状态：**M1–M4 已实现并实跑通过（2026-12-31）**；M5（Windows 原生 WGL）待验证。目的：把 `human-shell` 从「smoke 工具 + 平台无关核心」推进到「自己每天真的能启动、能开页、能接管」的桌面入口（总书 6.4 动机优先）。
+> 状态：**M1–M5 全部实现并实跑通过（2026-12-31）**：M1–M4 含每窗格独立 WebView 多窗格合成与查找滚动高亮（WSL2 Xvfb 回归 `LAUNCH_REGRESSION_EXIT=0`），M5 Windows 原生 `shell-launch.exe` 实跑 `example.com` / 红色 data 页 / 红蓝两窗格工作区恢复（见 §3 与 §4.3）。目的：把 `human-shell` 从「smoke 工具 + 平台无关核心」推进到「自己每天真的能启动、能开页、能接管」的桌面入口（总书 6.4 动机优先）。
 >
 > M1 实现说明：`tools/shell-launch` 先走**进程内 Servo `RenderingContext`**（与 `tools/shell-servo-smoke` 同一条已证明的渲染接线），单窗格 + `ShellSession`，不依赖外部 `servo-bridge`/MCP 即可打开真实页面；`browserd-mcp` 接线与多会话留到 M2/M4（届时补 `--mcp` 与 `handoff`）。
 > 现有可复用件：`tools/winit-smoke`（winit 0.30 真实窗口 + 键位 + 合成面 + Handoff Dock 闭环）、`tools/shell-servo-smoke`（`RenderingContext` 直接接线 + GL Fence + 4 窗格 GPU 合成）、`shell-app` 的 `ShellSession`（平铺 / 帧调度 / 命令面板 / Handoff Dock / SplitDelegate / MemoryArbiter / 工作区持久化）、`shell-compositor`（显存预算 + Fence）、`servo-core` 的 `browserd-mcp`（stdio JSON-RPC）与 `servo-bridge`（真实 `WebView`）。
@@ -32,10 +32,10 @@ tools/shell-launch/            # 新独立 workspace（与 winit-smoke / shell-s
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
 | M1 ✅ | 窗口 + 单窗格 + 真实 Servo 页面显示（`RenderingContext` 合成 + 像素回读非空） | `shell-launch https://example.com/ --frames 30 --seconds 15` 退出码 0，日志 `frames>0 non_blank>0 complete=true`；红色测试页 `red>0` |
-| M2 ✅ | 地址栏（`Ctrl+L`）+ 导航 + 页内查找（`Ctrl+F`）+ 命令面板（`Ctrl+Shift+P`） | `tools/shell-launch/regression.sh`（Xvfb + xdotool）：`LAUNCH_REGRESSION_EXIT=0`（`address open`、`find query="find-target" matches=1`、`palette open`、`palette exec cmd:split-h`、`navigate url=http://127.0.0.1:…`） |
-| M3 ✅ | 平铺（`Ctrl+Shift+H/V`、`Alt+H/J/K/L`）+ 工作区持久化（`--workspace`） | 回归脚本重启同一 `workspace.json`：`workspace roundtrip (panes=3 focused=3)`，`workspace restored`；键位 `SplitVertical` / `FocusLeft` / `ClosePane` 均 `ok=true` |
+| M2 ✅ | 地址栏（`Ctrl+L`）+ 导航 + 页内查找（`Ctrl+F`，滚动定位 + Enter 下一个命中）+ 命令面板（`Ctrl+Shift+P`） | `tools/shell-launch/regression.sh`（Xvfb + xdotool）：`LAUNCH_REGRESSION_EXIT=0`（`address open`、`find query="needle-item" count=3 index=0` → Enter → `count=3 index=1 scrollY=949`、`palette open`、`palette exec cmd:split-h`、`navigate url=http://127.0.0.1:…`） |
+| M3 ✅ | 平铺（`Ctrl+Shift+H/V`、`Alt+H/J/K/L`）+ 每窗格独立 WebView 多窗格合成 + 工作区持久化（`--workspace`） | 回归脚本：`view created pane=2/3`、红/蓝两页分屏 `composite views=2 panes=2 composited=2 pixels=480000 non_blank=480000 red=237428 blue=237286`；重启同一 `workspace.json`：`workspace roundtrip (panes=2 focused=1)`，`workspace restored` + `view created pane=2` + `composite views=2`；键位 `SplitVertical` / `FocusLeft` / `ClosePane` 均 `ok=true` |
 | M4 ✅ | Handoff Dock 接管 + `handoff.release` + 外部逃生舱 | 回归脚本 MCP 模式：`mcp agent navigate blocked: -32007` → `dock window created id=… session=agent-a7-s1` → `dock release action=…` → `handoff.release released=true was_suspended=true owner="human"` → `session.list … restored=true`；`LAUNCH_REGRESSION_EXIT=0` |
-| M5 ◑ | Windows 原生 WGL 实跑 + README 用法 | 未完成：Windows 侧原 `C:/tmp/g0-fork/servo` 已不存在，本轮尝试从 WSL 复制 servo 源码到 `D:/capy-build/g0-fork/servo`（1.7G，其中 `tests/wpt` 1.3G），WSL↔NTFS 9p 复制过慢（30 分钟仅 ~0.9G，且删除 `tests/wpt` 也超时）已中止；需在 Windows 侧重新 clone servo v0.9.0 + gate 补丁后 `cargo build --offline --config "patch.crates-io.servo.path='D:/capy-build/g0-fork/servo/components/servo'"` 再跑；Windows 原生窗口层已有 `winit-smoke.exe` 实跑记录 |
+| M5 ✅ | Windows 原生 WGL 实跑 + README 用法 | Windows 侧用 `gh api repos/servo/servo/tarball/d3c09dcb1` 下载 v0.9.0 基线 tarball 解压到 `D:/capy-build/g0-fork/servo`，按 `servo-core/fork/README.md` 打完整补丁链（与 WSL fork 33 个改动文件 md5 一致），`D:/capy-build/servo-target` 构建出 `shell-launch.exe`；原生实跑 `https://example.com/` → `frames=4760 fences_ok=4761 gl_fences_ok=4761 panes=1 views=1 pixels=480000 non_blank=479564 complete=true title="Example Domain" load_status="Complete" exit=0`，红色 data 页 → `red=476118 complete=true exit=0`，红/蓝两窗格工作区恢复 → `views=2 composited=2 red=238400 blue=240000 panes=2 complete=true exit=0`（§4.3） |
 
 ## 4. M1 实跑记录（2026-12-31，WSL2 Xvfb）
 
@@ -67,7 +67,7 @@ DATA_EXIT=0
 
 结论：窗口创建、`ShellSession` 单窗格、真实 Servo 页面加载（`Complete`）、窗口标题跟随页面标题（`Example Domain`）、GL Fence 与像素回读全部通过；退出码 0 且正常退出（无 segfault）。
 
-## 4.1 M2–M4 实跑记录（2026-12-31，WSL2 Xvfb）
+## 4.1 M2–M4 实跑记录（2026-12-31，WSL2 Xvfb；多窗格/查找滚动升级前记录，最新见 §4.2）
 
 回归脚本（`tools/shell-launch/regression.sh`，需 `xdotool`/`Xvfb`/`python3`）：
 
@@ -122,9 +122,65 @@ M4 日志摘要：
 - 工作区：`--workspace PATH` 启动时 `ShellSession::load_workspace`（日志 `workspace restored path=… panes=… focused=… layout=…`），退出/保存命令时 `save_workspace` 写回（`workspace saved …`）；重启后窗格数/焦点/布局一致（`panes=3 focused=3` 往返）。
 - Handoff Dock：`--mcp PATH --bridge PATH [--spool DIR] [--auto-release-ms N]` 时后台线程经 `browserd-mcp` stdio JSON-RPC 驱动 `servo-bridge`（Agent 白名单 `docs.rs` 越域 `-32007` → 事件 → `HandoffDock` 条目 + 独立 winit 浮窗 `Handoff Dock` → `--auto-release-ms` 后 `release_handoff` → `handoff.release` → `session.list` 验证 `owner=human restored=true`）；浮窗本轮只创建 winit 窗口（未接 GL 自绘，`winit-smoke` 的 DockRenderer 保留在 smoke 工具里）。
 
+## 4.2 多窗格渲染 + 查找滚动高亮（2026-12-31，WSL2 Xvfb）
+
+- **每窗格独立 WebView**：`App.views: Vec<PaneView>`，每个 `PaneView { pane, context: Rc<HeadlessTileContext>, delegate, webview }`；`sync_views()` 按 `session.layout()` 建/删/调整（分割、关闭、`Resized`、工作区恢复都会同步），每个 `HeadlessTileContext` 用自身 surfman 上下文并 attach `SurfaceSpec::new(w, h, 2)`。fresh 启动复用初始窗格（不再分裂出额外 root pane，`panes=1 views=1`）。
+- **CPU 合成**：`readback_composite()` 把每个窗格 `read_to_image(w, h)` 按 layout rect 拷入 800×600 主缓冲，统计 `non_blank/red/blue`；每 10 帧或 finish 时执行，并在 `readback_count <= 3` 或（views/composited/红/蓝存在性）签名变化时记一行 `composite views=… panes=… composited=… pixels=… non_blank=… red=… blue=…`。
+- **查找滚动高亮**：`run_find()` 注入 JS：`TreeWalker(SHOW_TEXT)` 收集文本节点，`indexOf` 统计全部命中并定位当前 `st.idx`，`Range` + `Selection` 选中命中文本，`scrollIntoView({block:'center'})` 滚动到视口中央；`window.__shellFind` 保存 `{q, idx, count}`，同查询再按 Enter 时 `advance=true` 循环下一个；返回 `{count,index}`，再 spin 180ms 读 `window.scrollY`，日志 `find query="…" count=N index=K scrollY=Y`；finish 摘要 `find=query=count`。
+- **回归实跑**（`tools/shell-launch/regression.sh`，页面含 3 处 `needle-item` 分处三个 1200px 区块 + `red.html`/`blue.html`；MCP 模式追加 Handoff Dock；两种模式均 `LAUNCH_REGRESSION_EXIT=0`）：
+
+```text
+[shell-launch] view created pane=1 url=http://127.0.0.1:8796/index.html size=800x600
+[shell-launch] find query="needle-item" count=3 index=0 scrollY=0
+[shell-launch] find query="needle-item" count=3 index=1 scrollY=949
+[shell-launch] view created pane=2 url=about:blank size=400x600
+[shell-launch] composite views=2 panes=2 composited=2 pixels=480000 non_blank=480000 red=237428 blue=237286
+[shell-launch] view created pane=3 url=about:blank size=400x300
+[shell-launch] workspace saved path=/tmp/shell-launch-workspace.json panes=2 focused=1 layout=2
+[shell-launch] frames=5250 fences_ok=9870 gl_fences_ok=9870 panes=2 views=2 focused=1 active_surfaces=2 pixels=480000 non_blank=479823 red=0 blue=237286 complete=true title="Shell Launch Regression" load_status="Complete" url=http://127.0.0.1:8796/index.html find=needle-item=3 handoff=none exit=0
+```
+
+结论：红/蓝两页分屏时合成缓冲同时含 `red=237428` 与 `blue=237286`（约各占半屏 240000 像素），证明两个窗格各自渲染不同页面并按 layout 正确拼接；查找首次命中 `scrollY=0`、第二次 Enter 到第 2 处命中 `scrollY=949` 并选中高亮；工作区保存/恢复 2 窗格（`panes=2 focused=1`）往返一致，恢复后创建 2 个 WebView 且合成 `views=2`。
+
+## 4.3 M5 Windows 原生实跑记录（2026-12-31）
+
+**源码准备**（Windows 侧，无 WSL 9p 复制）：`gh api repos/servo/servo/tarball/d3c09dcb1 > D:/capy-build/servo-base.tar.gz`（166MB，v0.9.0 基线 `d3c09dcb1`）→ `tar.exe -xzf` 解压到 `D:/capy-build/g0-fork/servo`（`--strip-components=1`）→ 依次 `git apply`：`fork/0001`、`0002`、`0003`、`gate0c/c1b`（awk 提取 diff，`--exclude=Cargo.lock`）、`gate0c/c3`、`c4`、`c2`、`gate1/g3b`（`components/servo/webview.rs` 两处因 3-way 上下文与 WSL 不同单独手动合入）、`fork/0004`、`0005`、`gate3/zenith-content-worker.patch`；与 WSL `/root/g0c/servo` fork 的 33 个改动文件逐文件 md5 比对一致。`webrender-patch` 已复制到 `D:/capy-build/g0-fork/webrender-patch`。
+
+**构建**（`C:\tmp\build-shell-launch-win.ps1`：vcvars64 + `CARGO_TARGET_DIR=D:\capy-build\servo-target` + `CARGO_PROFILE_DEV_DEBUG=0` + `CARGO_INCREMENTAL=0` + `MOZJS_ARCHIVE=D:\capy-build\mozjs-archive\libmozjs-x86_64-pc-windows-msvc.tar.gz`；源码副本 `D:\capy-build\hs-win` 避开中文路径）：
+
+```powershell
+cargo build -j 2 --offline --config "patch.crates-io.servo.path='D:/capy-build/g0-fork/servo/components/servo'"
+```
+
+- 首次失败：`mozjs_sys` 构建脚本内置 `curl` 下载预编译 Spidermonkey 失败（`entity not found`）后回退源码构建，又因 Windows 分支要求 target 目录名必须是 `target`（`cargo_target_dir` 找名为 `target` 的祖先）在 `build.rs:725` panic。
+- 解决：`gh release download mozjs-sys-v153.8.0-0 -R servo/mozjs -p libmozjs-x86_64-pc-windows-msvc.tar.gz -D D:/capy-build/mozjs-archive`（90MB），构建时用 `MOZJS_ARCHIVE` 指向本地压缩包；依赖缓存（Cargo 1.100 新布局 `debug/build/<crate>/<hash>/out/`）复用后剩余编译 3m00s，产出 `D:/capy-build/servo-target/debug/shell-launch.exe`（187MB）。
+- DPI 修复：winit 窗口改用 `PhysicalSize::new(800, 600)` 创建，离屏合成画布固定 800×600，`WindowEvent::Resized` 只记一行不重建上下文（修复前 1.5× 缩放下窗口 1200×900 → surfman WGL surface resize 后页面仍按 800×600 绘制在左下角，合成回读只有半屏 240000 像素）。
+
+**原生运行**（`C:\tmp\run-shell-launch-win.ps1`，直接启动 `shell-launch.exe`）：
+
+```text
+# https://example.com/ --frames 30 --seconds 10
+[shell-launch] view created pane=1 url=https://example.com/ size=800x600
+[shell-launch] frames=4760 fences_ok=4761 gl_fences_ok=4761 panes=1 views=1 focused=1 active_surfaces=1 pixels=480000 non_blank=479564 red=0 blue=0 complete=true title="Example Domain" load_status="Complete" url=https://example.com/ find= handoff=none exit=0
+
+# data:text/html,<body style="margin:0;background:#ff0000">… --frames 20 --seconds 4
+[shell-launch] frames=2230 fences_ok=2231 gl_fences_ok=2231 panes=1 views=1 focused=1 active_surfaces=1 pixels=480000 non_blank=479499 red=476118 blue=0 complete=true title="" load_status="Complete" url=data:text/html,... exit=0
+
+# about:blank --frames 20 --seconds 5 --workspace C:\tmp\ws-win.json（红/蓝两窗格工作区）
+[shell-launch] view created pane=1 url=data:text/html,<body style=margin:0;background:%23ff0000> size=400x600
+[shell-launch] view created pane=2 url=data:text/html,<body style=margin:0;background:%230000ff> size=400x600
+[shell-launch] servo ready url=data:text/html,... restored=true panes=2 views=2
+[shell-launch] composite views=2 panes=2 composited=2 pixels=480000 non_blank=480000 red=238400 blue=240000
+[shell-launch] workspace saved path=C:\tmp\ws-win.json panes=2 focused=1 layout=2
+[shell-launch] frames=2531 fences_ok=5064 gl_fences_ok=5064 panes=2 views=2 focused=1 active_surfaces=2 pixels=480000 non_blank=480000 red=238400 blue=240000 complete=true title="" load_status="Complete" url=data:text/html,... find= handoff=none exit=0
+```
+
+结论：M5 完成——Windows 原生 WGL 下 `shell-launch.exe` 可创建真实 winit 窗口、加载真实站点（`Example Domain`、`Complete`）、红色测试页 `red=476118`、恢复两窗格工作区后两个独立 WebView 同时渲染红/蓝页并合成（`red=238400 blue=240000`），全部退出码 0。Windows 侧未跑 xdotool 键盘交互回归（Xvfb 回归在 WSL2 上覆盖 M2–M4）。
+
 ## 5. 风险
 
-- **渲染接线**：`HeadlessTileContext` + `RenderingContext` 在离屏合成面渲染页面并回读；平铺（M3）目前只在 `ShellSession` 层维护窗格树/焦点/布局并持久化，窗口内只渲染当前活动 WebView（多窗格各自独立 WebView 渲染留待后续）。
-- **文字 UI**：顶栏用色条表示模式，输入内容显示在窗口标题与 stdout 日志，未做字形栅格化（无字体渲染器）；页内查找只统计命中数，不做滚动高亮。
+- **渲染接线**：`HeadlessTileContext` + `RenderingContext` 在离屏合成面渲染页面并回读；多窗格为**每窗格独立 WebView + CPU 拼接回读**（非 GPU 跨上下文 blit，`present()` 为空操作），每窗格各自持有 surfman 上下文与 Servo 进程内渲染线程，窗格数增长时内存/上下文开销线性增加（恢复 3 窗格约 900MB+）。
+- **文字 UI**：顶栏用色条表示模式，输入内容显示在窗口标题与 stdout 日志，未做字形栅格化（无字体渲染器）；页内查找已做 `Selection` 选中 + `scrollIntoView` 滚动定位，但高亮为浏览器原生选区而非自绘高亮层。
 - **输入法**：`Ctrl+L` 地址栏先只接受 ASCII 键盘输入；IME 走 `shell-ime` 的既有状态机（M2 之后再接）。
-- **构建成本**：新 tool 会新增一份 winit/surfman 编译；WSL 复用 `/root/g0c/target-linux` 与 `/root/g0c/servo` 补丁源（`CARGO_TARGET_DIR=/root/g0c/target-linux cargo build --offline --config 'patch.crates-io.servo.path="/root/g0c/servo/components/servo"'`）。Windows 原生 WGL（M5）：Windows 侧原先的 `C:/tmp/g0-fork/servo` 源码已不存在；本轮尝试从 WSL 复制 servo 源码到 `D:/capy-build/g0-fork/servo`，因 WSL↔NTFS 9p 复制 1.7G（含 `tests/wpt` 1.3G）过慢而中止（`D:/capy-build/g0-fork` 为部分副本，未用于构建）。后续需在 Windows 侧直接 clone servo v0.9.0 + gate 补丁到 `D:/capy-build/g0-fork/servo`，再 `cargo build --offline --config "patch.crates-io.servo.path='D:/capy-build/g0-fork/servo/components/servo'"`（`D:/capy-build/servo-target` 已有第三方依赖缓存）。
+- **构建成本**：新 tool 会新增一份 winit/surfman 编译；WSL 复用 `/root/g0c/target-linux` 与 `/root/g0c/servo` 补丁源（`CARGO_TARGET_DIR=/root/g0c/target-linux cargo build --offline --config 'patch.crates-io.servo.path="/root/g0c/servo/components/servo"'`）。Windows 原生（M5）已打通：源码在 `D:/capy-build/g0-fork/servo`（v0.9.0 tarball + 全套 gate 补丁，与 WSL fork 一致），构建脚本 `C:\tmp\build-shell-launch-win.ps1`（vcvars64 + `CARGO_TARGET_DIR=D:/capy-build/servo-target` + `MOZJS_ARCHIVE=D:/capy-build/mozjs-archive/libmozjs-x86_64-pc-windows-msvc.tar.gz`），源码副本 `D:/capy-build/hs-win`（避开中文路径）；增量编译 shell-launch 约 10–20s，依赖/补丁变更时全量约 15–20 分钟。
+- **Windows 窗口尺寸**：离屏合成画布固定 800×600，窗口用 `PhysicalSize::new(800, 600)` 创建，忽略 `WindowEvent::Resized`（winit 窗口当前只是事件/标题载体，像素经合成缓冲回读而非直接 blit 到窗口；surfman WGL 的 `resize_bound_surface` 在 DPI 缩放下不会同步实际帧缓冲）。

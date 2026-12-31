@@ -46,7 +46,7 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{
     ElementState, Ime, KeyEvent, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Window, WindowId};
@@ -329,13 +329,22 @@ impl RenderingContext for HeadlessTileContext {
     }
 }
 
-struct NoopWaker;
+#[derive(Debug, Clone)]
+enum ShellUserEvent {
+    ServoWake,
+    McpEvent,
+}
 
-impl servo::EventLoopWaker for NoopWaker {
+#[derive(Clone)]
+struct WinitWaker(EventLoopProxy<ShellUserEvent>);
+
+impl servo::EventLoopWaker for WinitWaker {
     fn clone_box(&self) -> Box<dyn servo::EventLoopWaker> {
-        Box::new(NoopWaker)
+        Box::new(self.clone())
     }
-    fn wake(&self) {}
+    fn wake(&self) {
+        let _ = self.0.send_event(ShellUserEvent::ServoWake);
+    }
 }
 
 struct LaunchDelegate {
@@ -476,6 +485,7 @@ fn run_mcp_handoff(
     spool: &str,
     events: Sender<ShellEvent>,
     release_rx: Receiver<()>,
+    wake: EventLoopProxy<ShellUserEvent>,
 ) -> String {
     let listener = match TcpListener::bind(("127.0.0.1", 0)) {
         Ok(l) => l,
@@ -582,6 +592,7 @@ fn run_mcp_handoff(
         reason,
         url: url.clone(),
     });
+    let _ = wake.send_event(ShellUserEvent::McpEvent);
     if release_rx.recv_timeout(Duration::from_secs(10)).is_err() {
         return "timed out waiting for shell handoff.release".to_string();
     }
@@ -1177,10 +1188,13 @@ struct App {
     dock_canvas: (usize, usize),
     dock_dirty: bool,
     dock_present_logged: bool,
+    proxy: EventLoopProxy<ShellUserEvent>,
+    ui_dirty: bool,
+    last_status: String,
 }
 
 impl App {
-    fn new(cli: Cli) -> Self {
+    fn new(cli: Cli, proxy: EventLoopProxy<ShellUserEvent>) -> Self {
         let mut session = ShellSession::new(Rect::new(0.0, 0.0, WIDTH as f64, HEIGHT as f64));
         let mut restored = false;
         if let Some(path) = &cli.workspace {
@@ -1222,8 +1236,9 @@ impl App {
                 let (release_tx, release_rx) = mpsc::channel();
                 let mcp_c = mcp.clone();
                 let bridge_c = bridge.clone();
+                let wake = proxy.clone();
                 let handle = std::thread::spawn(move || {
-                    run_mcp_handoff(&mcp_c, &bridge_c, &spool, events_tx, release_rx)
+                    run_mcp_handoff(&mcp_c, &bridge_c, &spool, events_tx, release_rx, wake)
                 });
                 (Some(handle), Some(events_rx), Some(release_tx))
             }
@@ -1276,6 +1291,9 @@ impl App {
             dock_canvas: (0, 0),
             dock_dirty: false,
             dock_present_logged: false,
+            proxy,
+            ui_dirty: false,
+            last_status: String::new(),
         }
     }
 
@@ -1489,7 +1507,7 @@ impl App {
         let servo = ServoBuilder::default()
             .opts(opts)
             .preferences(servo::Preferences::default())
-            .event_loop_waker(Box::new(NoopWaker))
+            .event_loop_waker(Box::new(WinitWaker(self.proxy.clone())))
             .build();
         self.servo = Some(servo);
         self.current_url = url.to_string();
@@ -1790,6 +1808,7 @@ impl App {
     }
 
     fn on_key(&mut self, key: Key, repeat: bool) {
+        self.ui_dirty = true;
         if !matches!(self.mode, InputMode::Normal) {
             if self.modifiers.control_key() || self.modifiers.alt_key() {
                 if let Some(chord) = self.chord(&key) {
@@ -1798,6 +1817,11 @@ impl App {
                         self.session.palette_open = false;
                         self.mode = InputMode::Normal;
                         self.open_address();
+                        return;
+                    }
+                    if chord == "Ctrl+Q" {
+                        log("key Ctrl+Q -> quit");
+                        self.pending_quit = true;
                         return;
                     }
                     if let Some(action) = self.keymap.resolve(&chord) {
@@ -1830,6 +1854,11 @@ impl App {
                 if let Key::Character(c) = &key {
                     if c.eq_ignore_ascii_case("r") {
                         self.reload_focused();
+                        return;
+                    }
+                    if c.eq_ignore_ascii_case("q") {
+                        log("key Ctrl+Q -> quit");
+                        self.pending_quit = true;
                         return;
                     }
                 }
@@ -2033,6 +2062,7 @@ impl App {
                 }
             }
             self.hover_pane = new_pane;
+            self.ui_dirty = true;
         }
     }
 
@@ -2040,6 +2070,7 @@ impl App {
         let Some(pos) = self.cursor else {
             return;
         };
+        self.ui_dirty = true;
         let (cx, cy) = self.canvas_coords(pos.0, pos.1);
         let Some((pane, dx, dy, _)) = self.pane_at_canvas(cx, cy) else {
             return;
@@ -2077,6 +2108,7 @@ impl App {
         let Some(pos) = self.cursor else {
             return;
         };
+        self.ui_dirty = true;
         let (cx, cy) = self.canvas_coords(pos.0, pos.1);
         let Some((pane, dx, dy, _)) = self.pane_at_canvas(cx, cy) else {
             return;
@@ -2108,6 +2140,7 @@ impl App {
     }
 
     fn handle_ime(&mut self, ime: Ime) {
+        self.ui_dirty = true;
         let focused = self.focused_pane();
         let Some(view) = self.views.iter().find(|v| v.pane == focused) else {
             return;
@@ -2512,6 +2545,7 @@ impl App {
             None => return,
         };
         for event in events {
+            self.ui_dirty = true;
             match event {
                 ShellEvent::AgentSuspended {
                     session_id,
@@ -2592,16 +2626,16 @@ impl App {
         }
     }
 
-    fn present_dock(&mut self) {
+    fn present_dock(&mut self) -> bool {
         if !self.dock_dirty {
-            return;
+            return false;
         }
         let (cw, ch) = self.dock_canvas;
         if cw == 0 || ch == 0 {
-            return;
+            return false;
         }
         let Some(presenter) = self.dock_presenter.as_mut() else {
-            return;
+            return false;
         };
         let session = self.dock_session.clone().unwrap_or_default();
         let reason = self
@@ -2644,12 +2678,16 @@ impl App {
             ));
         }
         self.dock_dirty = false;
+        true
     }
 
-    fn step(&mut self) {
+    fn step(&mut self) -> bool {
         let Some(servo) = self.servo.take() else {
-            return;
+            return false;
         };
+        if !self.auto_exit() {
+            self.frames += 1;
+        }
         let focused = self.focused_pane();
         let mut any_dirty = false;
         servo.spin_event_loop();
@@ -2711,10 +2749,26 @@ impl App {
                 }
             }
         }
-        if any_dirty || self.frames % 10 == 0 || self.should_finish() {
+        let status = self
+            .views
+            .iter()
+            .find(|v| v.pane == focused)
+            .and_then(|v| v.webview.status_text())
+            .unwrap_or_default();
+        if status != self.last_status {
+            self.last_status = status;
+            self.ui_dirty = true;
+        }
+        let ui_dirty = std::mem::take(&mut self.ui_dirty);
+        let composited = any_dirty
+            || ui_dirty
+            || (self.auto_exit() && self.frames % 10 == 0)
+            || self.should_finish();
+        if composited {
             self.readback_composite();
         }
         self.servo = Some(servo);
+        composited
     }
 
     fn finish(&mut self, event_loop: &ActiveEventLoop) {
@@ -2771,7 +2825,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<ShellUserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             let title = self
@@ -2890,10 +2944,14 @@ impl ApplicationHandler for App {
                         p.resize(size.width, size.height);
                     }
                     self.sync_views();
+                    self.ui_dirty = true;
                 }
             }
             WindowEvent::RedrawRequested => {
                 self.frames += 1;
+                if !self.auto_exit() {
+                    self.ui_dirty = true;
+                }
                 if self.should_finish() {
                     self.finish(event_loop);
                 }
@@ -2902,16 +2960,30 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ShellUserEvent) {}
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.drain_events(event_loop);
         self.tick_dock_release();
-        self.step();
-        self.present_dock();
-        if let Some(w) = &self.window {
-            w.request_redraw();
-        }
-        if let Some(w) = &self.dock_window {
-            w.request_redraw();
+        let composited = self.step();
+        let dock_presented = self.present_dock();
+        if self.auto_exit() {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            if let Some(w) = &self.dock_window {
+                w.request_redraw();
+            }
+        } else {
+            if !composited && !dock_presented {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            if let Some(deadline) = self.dock_release_at {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
         }
         if self.pending_quit || self.should_finish() {
             self.finish(event_loop);
@@ -2928,8 +3000,11 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
-    let event_loop = EventLoop::new().expect("event loop");
-    let mut app = App::new(cli);
+    let event_loop = EventLoop::<ShellUserEvent>::with_user_event()
+        .build()
+        .expect("event loop");
+    let proxy = event_loop.create_proxy();
+    let mut app = App::new(cli, proxy);
     event_loop.run_app(&mut app).expect("run_app");
     if app.exit_code == 0 {
         std::process::ExitCode::SUCCESS

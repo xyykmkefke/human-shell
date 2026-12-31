@@ -242,10 +242,30 @@ cargo build -j 2 --offline --config "patch.crates-io.servo.path='D:/capy-build/g
 
 **仍未做**：多窗格仍是每窗格独立 WebView + CPU 拼接回读（未做跨上下文 GPU 零拷贝合成/共享纹理）；无标签页/书签/历史 UI（只有键盘/命令面板后退前进）；输入法只接 Commit/Disabled（未接预编辑文本与候选框定位，回归未覆盖 IME）；鼠标拖选文本/右键菜单/权限条未接；Windows 侧键盘输入未自动化验证（Xvfb 回归覆盖）。
 
+## 4.6 事件驱动空闲循环 + Ctrl+Q 退出（2026-12-31 续）
+
+**背景**：§4.4–§4.5 的 `shell-launch` 每轮 `about_to_wait` 都 `request_redraw` 并以 `Poll` 空转，且 `NoopWaker` 让 Servo 无法唤醒事件循环；Windows 实测交互运行 8s 累计 CPU 9.39s（≈ 一个核心持续满载），日常挂着页面代价太高。
+
+- **真实 waker**：`ServoBuilder::event_loop_waker` 换成 `WinitWaker(EventLoopProxy<ShellUserEvent>)`，`wake()` 发送 `ShellUserEvent::ServoWake`；MCP 线程在投递 `ShellEvent::AgentSuspended` 后也 `send_event(ShellUserEvent::McpEvent)` 唤醒主循环；事件循环改为 `EventLoop::<ShellUserEvent>::with_user_event().build()`。
+- **交互模式按需合成**：未传 `--frames/--seconds` 时 `ControlFlow::Wait`（Handoff Dock 倒计时期间 `WaitUntil(deadline)`）；`App` 新增 `ui_dirty`（键盘/IME/鼠标按键/滚轮/焦点/缩放/模式切换/聚焦状态栏变化/MCP 事件）与 `last_status`，`step()` 仅在 `any_dirty || ui_dirty` 时 `readback_composite()`，返回是否合成；空闲且无 dock 上屏时 `about_to_wait` 休眠 4ms（X11/Xvfb 下 winit 对 Wait 仍会空转，休眠把主循环压到约 250Hz、CPU 约 6% 单核）。`--frames/--seconds` 测试模式保持原 `Poll` + 每 10 帧回读的节奏与日志。
+- **Ctrl+Q 退出**：Normal 与文本输入模式 `Ctrl+Q` → `pending_quit` → `finish`（保存工作区、打印摘要 `key Ctrl+Q -> quit` / `exit=0`）；交互模式 `RedrawRequested` 也标记 `ui_dirty`，窗口遮挡/恢复后重绘。
+- **回归**：`regression.sh` 新增交互模式阶段（无自动退出参数启动 → `xdotool key ctrl+q`）：`present frames=1 size=800x600 canvas=800x600`、`key Ctrl+Q -> quit`、`frames=[1-9]… complete=true title="Shell Launch Regression" … exit=0`；WSL2 普通 + MCP 两模式 `LAUNCH_REGRESSION_EXIT=0`。
+
+**CPU 实测**：
+
+| 场景 | 改前 | 改后 |
+| --- | --- | --- |
+| WSL2 Xvfb 交互空闲（主线程 3s 窗口 `/proc/<tid>/stat`） | 2.60s（≈85% 单核） | 0.18s（≈6% 单核） |
+| Windows 原生交互 8s 累计 `TotalProcessorTime`（example.com） | 9.39s（auto-exit 轮询 11s 窗口） | 1.17s（`frames=22 present=7 exit=0`，窗口关闭触发 `CloseRequested`） |
+
+Windows 交互日志：`present frames=1 size=800x600 canvas=800x600 bright=459873 total=480000`、`page title="Example Domain"`、`frames=22 fences_ok=21 gl_fences_ok=21 panes=1 views=1 focused=1 pixels=480000 non_blank=479564 complete=true title="Example Domain" exit=0`；auto-exit 回归复跑 `frames=2250 … present=232 exit=0`、红/蓝两窗格 `red=240000 blue=240000 exit=0`、`MoveWindow` 1478×994 `red=734566 blue=734566 exit=0` 均不受影响。
+
+**仍未做**：多窗格仍是每窗格独立 WebView + CPU 拼接回读（未做跨上下文 GPU 零拷贝合成/共享纹理）；无标签页/书签/历史 UI（只有键盘/命令面板后退前进）；输入法只接 Commit/Disabled（未接预编辑文本与候选框定位，回归未覆盖 IME）；鼠标拖选文本/右键菜单/权限条未接；Windows 侧键盘输入未自动化验证（Xvfb 回归覆盖）。
+
 ## 5. 风险
 
 - **渲染接线**：`HeadlessTileContext` + `RenderingContext` 在离屏合成面渲染页面并回读；多窗格为**每窗格独立 WebView + CPU 拼接回读**（非 GPU 跨上下文 blit，`present()` 为空操作），主窗口经 `WindowPresenter`（widget surface + 纹理 blit）真正上屏；每窗格各自持有 surfman 上下文与 Servo 进程内渲染线程，窗格数增长时内存/上下文开销线性增加（恢复 3 窗格约 900MB+）。
 - **文字 UI**：顶栏/查找/面板/Dock 已用 `ab_glyph` + 系统字体渲染真实文字；中文依赖系统 CJK 字体（Windows `msyh.ttc`、Linux NotoSansCJK，缺失时回退 `?`）；输入框只做单行、无光标闪烁/选区编辑。
 - **输入法**：`Ctrl+L` 地址栏先只接受 ASCII 键盘输入；IME 走 `shell-ime` 的既有状态机（M2 之后再接）。
 - **构建成本**：新 tool 会新增一份 winit/surfman 编译；WSL 复用 `/root/g0c/target-linux` 与 `/root/g0c/servo` 补丁源（`CARGO_TARGET_DIR=/root/g0c/target-linux cargo build --offline --config 'patch.crates-io.servo.path="/root/g0c/servo/components/servo"'`）。Windows 原生（M5）已打通：源码在 `D:/capy-build/g0-fork/servo`（v0.9.0 tarball + 全套 gate 补丁，与 WSL fork 一致），构建脚本 `C:\tmp\build-shell-launch-win.ps1`（vcvars64 + `CARGO_TARGET_DIR=D:/capy-build/servo-target` + `MOZJS_ARCHIVE=D:/capy-build/mozjs-archive/libmozjs-x86_64-pc-windows-msvc.tar.gz`），源码副本 `D:/capy-build/hs-win`（避开中文路径）；增量编译 shell-launch 约 10–20s，依赖/补丁变更时全量约 15–20 分钟。
-- **窗口尺寸与 DPI**：§4.5 起逻辑画布=窗口物理像素，`WindowEvent::Resized` 重建 `WindowPresenter` 纹理/FBO 与各窗格离屏 surface、按新尺寸重排平铺 rect 并触发 Servo 重绘；`ui_scale` 取 `scale_factor().clamp(1.0,3.0)` 缩放顶栏/HUD/面板/状态栏文字（Windows 1.5× DPI 实测 `ui scale=1.5`、`presenter resized physical=1478x994 canvas=1478x994`、两窗格重绘 `red=734566 blue=734566`）。`HeadlessTileContext::resize` 必须重建 `SurfaceType::Generic` surface（`resize_bound_surface` 对 Generic 不可用）；窗格尺寸变化会触发一次 Servo relayout+repaint，极端频繁拖拽缩放时可能有短暂旧帧。
+- **窗口尺寸与 DPI**：§4.5 起逻辑画布=窗口物理像素，`WindowEvent::Resized` 重建 `WindowPresenter` 纹理/FBO 与各窗格离屏 surface、按新尺寸重排平铺 rect 并触发 Servo 重绘；`ui_scale` 取 `scale_factor().clamp(1.0,3.0)` 缩放顶栏/HUD/面板/状态栏文字（Windows 1.5× DPI 实测 `ui scale=1.5`、`presenter resized physical=1478x994 canvas=1478x994`、两窗格重绘 `red=734566 blue=734566`）。`HeadlessTileContext::resize` 必须重建 `SurfaceType::Generic` surface（`resize_bound_surface` 对 Generic 不可用）；窗格尺寸变化会触发一次 Servo relayout+repaint，极端频繁拖拽缩放时可能有短暂旧帧。交互模式已改为事件驱动 + 空闲 4ms 休眠（§4.6）；`--frames/--seconds` 测试模式仍是 `Poll` 快速循环（为保持回归日志节奏与确定性），长时间挂测时 CPU 占用偏高属预期。

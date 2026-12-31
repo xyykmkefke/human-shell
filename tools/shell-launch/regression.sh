@@ -4,6 +4,7 @@
 #   - 鼠标滚轮/点击/键盘输入路由到真实 WebView（页面标题回显 `Scroll:…` / `Typed:abc`）
 #   - 页内查找（3 处命中，DOM `<mark>` 高亮 + scrollIntoView，Enter 下一个命中）
 #   - 命令面板 / 平铺键位 / 每窗格独立 WebView 多窗格合成（红/蓝两页分屏）/ 工作区持久化 / 可选 Handoff Dock 自绘。
+#   - 窗口缩放 1000x700 重排重绘、历史后退/前进/重载、交互模式事件驱动循环 + Ctrl+Q 退出。
 #
 # 用法：
 #   ./regression.sh
@@ -24,6 +25,7 @@ fi
 DISPLAY_NUM="${SHELL_LAUNCH_DISPLAY:-:98}"
 LOG="${SHELL_LAUNCH_LOG:-/tmp/shell-launch-regression.log}"
 LOG2="${SHELL_LAUNCH_LOG2:-/tmp/shell-launch-regression-restore.log}"
+LOG3="${SHELL_LAUNCH_LOG3:-/tmp/shell-launch-regression-interactive.log}"
 WS="${SHELL_LAUNCH_WORKSPACE:-/tmp/shell-launch-workspace.json}"
 PORT="${SHELL_LAUNCH_PORT:-8796}"
 
@@ -66,7 +68,7 @@ fi
 export DISPLAY="$DISPLAY_NUM"
 unset WAYLAND_DISPLAY
 
-rm -f "$WS" "$LOG" "$LOG2"
+rm -f "$WS" "$LOG" "$LOG2" "$LOG3"
 ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 22 --workspace "$WS")
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then
   ARGS+=(--mcp "$SHELL_LAUNCH_MCP" --bridge "${SHELL_LAUNCH_BRIDGE:-/root/g3/bin/servo-bridge}" --spool "${SHELL_LAUNCH_SPOOL:-/tmp/shell-launch-spool}")
@@ -188,6 +190,23 @@ APP_EXIT=$?
 "$BIN" about:blank --frames 5 --seconds 2 --workspace "$WS" > "$LOG2" 2>&1
 RESTORE_EXIT=$?
 
+# 交互模式（无 --frames/--seconds）：事件驱动循环 + Ctrl+Q 退出
+"$BIN" "http://127.0.0.1:$PORT/index.html" > "$LOG3" 2>&1 &
+IAPP_PID=$!
+IWID=""
+for _ in $(seq 1 80); do
+  IWID="$(xdotool search --name "shell-launch" 2>/dev/null | head -1 || true)"
+  [ -n "$IWID" ] && break
+  sleep 0.1
+done
+xdotool windowfocus --sync "$IWID" 2>/dev/null || true
+sleep 1.2
+xdotool key ctrl+q
+for _ in $(seq 1 50); do kill -0 "$IAPP_PID" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$IAPP_PID" 2>/dev/null; then kill "$IAPP_PID" 2>/dev/null || true; fi
+wait "$IAPP_PID" 2>/dev/null
+INTERACTIVE_EXIT=$?
+
 kill "$HTTP_PID" 2>/dev/null || true
 [ -n "$XVFB_PID" ] && kill "$XVFB_PID" 2>/dev/null || true
 
@@ -213,6 +232,22 @@ check2() {
     echo "PASS(restore): $1"
   else
     echo "FAIL(restore): $1"
+    FAIL=1
+  fi
+}
+check3() {
+  if grep -qF "$1" "$LOG3"; then
+    echo "PASS(interactive): $1"
+  else
+    echo "FAIL(interactive): $1"
+    FAIL=1
+  fi
+}
+check3_re() {
+  if grep -qE "$1" "$LOG3"; then
+    echo "PASS(interactive,re): $1"
+  else
+    echo "FAIL(interactive,re): $1"
     FAIL=1
   fi
 }
@@ -250,6 +285,10 @@ check "workspace saved"
 check_re '^\[shell-launch\] frames=[0-9]+ fences_ok=[0-9]+ gl_fences_ok=[0-9]+ panes=2 views=2 focused=[0-9]+ active_surfaces=2 pixels=700000 non_blank=[1-9][0-9]* red=[0-9]+ blue=[0-9]+ complete=true .* find=needle-item=3 .* present=[1-9][0-9]* exit=0$'
 check "fences_ok="
 
+check3 "present frames=1 size=800x600 canvas=800x600"
+check3 "key Ctrl+Q -> quit"
+check3_re '^\[shell-launch\] frames=[1-9][0-9]* fences_ok=[0-9]+ gl_fences_ok=[0-9]+ panes=1 views=1 focused=1 .* complete=true title="Shell Launch Regression".* exit=0$'
+
 check2 "workspace restored"
 check2 "view created pane=2"
 check2 "composite views=2 panes=2 composited=2"
@@ -285,8 +324,13 @@ if [ "$RESTORE_EXIT" -ne 0 ]; then
   echo "FAIL: shell-launch restore exit code $RESTORE_EXIT"
   FAIL=1
 fi
+if [ "$INTERACTIVE_EXIT" -ne 0 ]; then
+  echo "FAIL: shell-launch interactive exit code $INTERACTIVE_EXIT"
+  FAIL=1
+fi
 
 echo "log: $LOG"
 echo "restore log: $LOG2"
+echo "interactive log: $LOG3"
 echo "LAUNCH_REGRESSION_EXIT=$FAIL"
 exit "$FAIL"

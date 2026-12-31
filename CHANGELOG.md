@@ -26,6 +26,9 @@ human-shell · 去标签化零拷贝原生桌面工作台与宿主外壳（项�
   - **历史后退/前进/重载**：`history_back()`/`history_forward()`/`reload_focused()`（`WebView::can_go_back/go_back(1)/can_go_forward/go_forward(1)/reload()`），Normal 模式 `Alt+Left`/`Alt+Right`/`Ctrl+R` 与命令面板 `cmd:back`/`cmd:forward`（共 10 命令）/`cmd:reload` 触发；`step()` 同步聚焦 view `url()` 变化到 `current_url`/pane.url（日志 `page url=…`、`history back can=… pane=…`、`history forward can=… pane=…`、`reload pane=…`）。
   - **悬停状态栏**：聚焦 WebView `status_text()` 非空时在画布底部绘制深色状态条 + 链接 URL 文本（按 `ui_scale` 缩放）。
   - 回归 `tools/shell-launch/regression.sh` 增补：窗口缩放 `1000x700`（`presenter resized physical=1000x700 canvas=1000x700`、`view resized pane=1 size=1000x700`、缩放后重绘 `present … total=700000`）、红/蓝分屏 `pixels=700000`、历史 `Alt+Left`/`Alt+Right` 与 `Ctrl+R` 断言；WSL2 普通/MCP 两模式 `LAUNCH_REGRESSION_EXIT=0`；Windows 原生窗口 `MoveWindow` 缩放 `1478x994` 后两窗格重绘 `non_blank=1469132 red=734566 blue=734566 exit=0`。
+  - **事件驱动空闲循环（省 CPU）**：`Servo` 的 `event_loop_waker` 从 `NoopWaker` 换成基于 winit `EventLoopProxy` 的 `WinitWaker`；交互模式（未传 `--frames/--seconds`）设置 `ControlFlow::Wait`（Handoff Dock 倒计时用 `WaitUntil(deadline)`），仅在 Servo 新帧 / 输入 / 缩放 / 模式切换（`any_dirty`/`ui_dirty`/`dock_dirty`）时合成与上屏，空闲时 `about_to_wait` 休眠 4ms 规避 X11/Xvfb 下 winit 的空转；WSL2 交互空闲主线程 CPU 由 3s 窗口 2.60s 降到 0.18s（约 -93%），Windows 交互 8s 累计 CPU 由 9.39s 降到 1.17s（`frames=22 present=7 exit=0`）；`--frames/--seconds` 测试模式保持 `Poll` 快速循环与原有日志节奏。
+  - **Ctrl+Q 退出**：Normal 与文本模式 `Ctrl+Q` → `pending_quit` → `finish`（保存工作区并打印摘要，`key Ctrl+Q -> quit`、`exit=0`）；交互模式 `RedrawRequested` 也标记 `ui_dirty` 以便窗口被遮挡/恢复后重绘。
+  - 回归 `tools/shell-launch/regression.sh` 新增交互模式阶段（无自动退出参数启动 → `Ctrl+Q`）：断言 `present frames=1 size=800x600 canvas=800x600`、`key Ctrl+Q -> quit`、`frames=[1-9]… complete=true title="Shell Launch Regression" … exit=0`；WSL2 普通/MCP 两模式 `LAUNCH_REGRESSION_EXIT=0`。
 
 ### CI
 

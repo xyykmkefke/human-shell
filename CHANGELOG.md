@@ -6,7 +6,12 @@ human-shell · 去标签化零拷贝原生桌面工作台与宿主外壳（项�
 
 ### Features
 
-- 新增日常入口 `tools/shell-launch`（M1）：`shell-launch [url] [--frames N] [--seconds S] [--title TEXT]` 创建真实 winit 窗口，`ShellSession` 单窗格 + 进程内 Servo `RenderingContext` 渲染页面、窗口标题跟随页面标题、GL Fence 与像素回读，自动退出模式输出 `[shell-launch] frames=… non_blank=… red=… complete=… title=… load_status=… exit=…`。WSL2 Xvfb 实跑：`https://example.com/` → `frames=15620 non_blank=479931 complete=true title="Example Domain" load_status="Complete" exit=0`；红色 data 页 → `red=477555 exit=0`。设计见 `docs/DAILY_DRIVER.md`（M2–M5 待做）。
+- 新增日常入口 `tools/shell-launch`（M1–M4）：`shell-launch [url] [--frames N] [--seconds S] [--title TEXT] [--workspace PATH] [--mcp PATH --bridge PATH --spool DIR] [--auto-release-ms N]`。
+  - M1：真实 winit 窗口 + `ShellSession` + 进程内 Servo `RenderingContext` 渲染页面、窗口标题跟随页面标题、GL Fence 与像素回读；WSL2 Xvfb 实跑 `https://example.com/` → `frames=15620 non_blank=479931 complete=true title="Example Domain" load_status="Complete" exit=0`，红色 data 页 → `red=477555 exit=0`。
+  - M2：输入模式 `Normal/Address/Find/Palette`；`Ctrl+L` 地址栏（无 scheme 的 localhost/127.0.0.1 补 `http://`，其余补 `https://`，Enter 导航）、`Ctrl+F` 页内查找（JS 统计 `document.body.innerText` 命中数）、`Ctrl+Shift+P` 命令面板（8 命令 + 模糊过滤/上下选择/回车执行）；4px 模式色条顶栏（普通深灰 / 地址栏橙 / 查找青 / 面板紫），输入文本显示在窗口标题；文本模式中全局 chord 仍生效。
+  - M3：平铺键位（`Ctrl+Shift+H/V/W`、`Alt+H/J/K/L`、`Ctrl+Shift+=/-`）经 `Keymap`/`ShellSession::apply_action` 驱动；`--workspace PATH` 启动 `load_workspace`、退出/保存命令写回 `workspace.json`（重启往返 `panes=3 focused=3`）。
+  - M4：`--mcp/--bridge/--spool` 时后台线程经 `browserd-mcp` stdio JSON-RPC 驱动 `servo-bridge`：Agent 白名单 `docs.rs` 越域 `-32007` → `HandoffDock` 条目 + 独立 winit 浮窗 `Handoff Dock` → 自动 `release_handoff` → `handoff.release released=true was_suspended=true` → `session.list … restored=true`。
+  - 回归脚本 `tools/shell-launch/regression.sh`（Xvfb + xdotool）：M2+M3+M4 全 PASS，`LAUNCH_REGRESSION_EXIT=0`；`cargo fmt -- --check` 0 差异。M5（Windows 原生 WGL）待验证。设计/实跑记录见 `docs/DAILY_DRIVER.md`。
 
 ### CI
 

@@ -21,3 +21,4 @@ winit = "0.30"
 shell-app = { path = "../../crates/shell-app" }
 shell-tiling = { path = "../../crates/shell-tiling" }
 shell-compositor = { path = "../../crates/shell-compositor" }
+shell-hud = { path = "../../crates/shell-hud" }

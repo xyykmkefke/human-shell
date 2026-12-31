@@ -39,15 +39,97 @@ jobs:
           path: dist/human-shell-${{ matrix.target }}.*
           if-no-files-found: error
 
+  build-linux-shell-launch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: install build dependencies (Ubuntu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates ccache clang cmake curl g++ git gperf \
+            gstreamer1.0-libav gstreamer1.0-plugins-bad gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-tools \
+            libdbus-1-dev libegl1-mesa-dev libfreetype6-dev libges-1.0-dev \
+            libgl1-mesa-dri libgles2-mesa-dev libglib2.0-dev \
+            libgstreamer-plugins-bad1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-good1.0-dev libgstrtspserver-1.0-dev libharfbuzz-dev \
+            liblzma-dev libudev-dev libunwind-dev libvulkan1 libx11-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-0 \
+            libxkbcommon0 libxmu-dev libxmu6 llvm-dev m4 xorg-dev
+
+      - name: clone servo v0.9.0 + servo-core fork patches (incl. 0004/0005/0006)
+        run: |
+          set -e
+          git clone --depth 1 --branch main https://github.com/xyykmkefke/servo-core.git servo-core-src
+          git clone --depth 1 --branch v0.9.0 https://github.com/servo/servo.git servo
+          cd servo
+          git config user.email ci@local
+          git config user.name ci
+          awk '/^diff --git/{f=1} f' ../servo-core-src/gate0c/c1b/c1b.patch > /tmp/c1b.diff
+          git apply --exclude=Cargo.lock /tmp/c1b.diff
+          git add -A && git commit -q -m "gate0c C1b"
+          git am ../servo-core-src/gate0c/c3/c3.patch
+          git am ../servo-core-src/gate0c/c4/c4.patch
+          git am ../servo-core-src/gate1/g3b/g3b.patch
+          git apply ../servo-core-src/gate3/zenith-content-worker.patch
+          git apply ../servo-core-src/fork/0004-gate3-shadow-root-bind-to-tree-deep-nesting.patch
+          git apply ../servo-core-src/fork/0005-gate3-style-thread-stack-32mb.patch
+          git apply ../servo-core-src/fork/0006-gate3-select-hide-control-on-blur.patch
+          git log --oneline -7
+
+      - name: cargo build shell-launch --release (Linux)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -e
+          cargo build --release -j 4 --manifest-path tools/shell-launch/Cargo.toml \
+            --config "patch.crates-io.servo.path='$GITHUB_WORKSPACE/servo/components/servo'"
+          ls -la tools/shell-launch/target/release/shell-launch
+
+      - name: package (linux)
+        run: |
+          mkdir -p dist/stage
+          cp tools/shell-launch/target/release/shell-launch dist/stage/
+          tar -C dist/stage -czf dist/human-shell-x86_64-unknown-linux-gnu.tar.gz shell-launch
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: human-shell-x86_64-unknown-linux-gnu
+          path: dist/human-shell-x86_64-unknown-linux-gnu.*
+          if-no-files-found: error
+
   release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, build-linux-shell-launch]
+    if: startsWith(github.ref, 'refs/tags/v') && !cancelled()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: attach to GitHub Release
         env:

@@ -1,0 +1,166 @@
+# shell-launch —— 个人人机共驾浏览器的日常入口
+
+`tools/shell-launch` 是 human-shell 的日常入口可执行文件：一个真实原生窗口（winit）内嵌进程内 Servo（v0.9.0，经 `servo-core` fork 补丁链构建），多窗格平铺、自绘文字 UI、GPU 合成上屏、IME/剪贴板/右键菜单、embedder controls 自绘叠加层、历史/书签/标签页，并可把每次访问写入 `browse-graph` 的 Spool 做本地知识图谱检索。
+
+设计稿与逐轮实跑记录见 [`docs/DAILY_DRIVER.md`](../../docs/DAILY_DRIVER.md)（§4.1–§4.9）。
+
+## 用法
+
+```text
+shell-launch [url] [OPTIONS]
+
+位置参数：
+  url                     启动时打开的地址（缺省 about:blank）
+
+选项：
+  --frames N              渲染 N 帧后退出（测试模式，Poll 循环）
+  --seconds S             运行 S 秒后退出（测试模式，Poll 循环）
+  --title TEXT            初始窗口标题
+  --workspace PATH        平铺工作区 JSON（默认 <cwd>/workspace.json）
+  --bookmarks PATH        书签 JSON（默认 <workspace>.bookmarks.json）
+  --history PATH          历史 JSON（默认 <workspace>.history.json）
+  --mcp PATH              启用 browserd-mcp 接管（Handoff Dock 闭环）
+  --bridge PATH           servo-bridge 可执行文件（配合 --mcp）
+  --spool DIR             browserd-mcp 的会话 Spool 目录（配合 --mcp）
+  --auto-release-ms N     Handoff Dock 自动释放倒计时（毫秒）
+  --graph-spool DIR       browse-graph Spool 目录（写入访问事件）
+  --graph-stream ID       Spool stream id（默认 shell-launch）
+  --graph-root DIR        browse-graph 数据根目录（bg-cli --root）
+  --bg-cli PATH           bg-cli 可执行文件（ingest / search）
+  --help                  打印帮助
+```
+
+交互模式（未传 `--frames`/`--seconds`）为事件驱动循环（`ControlFlow::Wait` + winit waker），空闲时几乎不占 CPU；`Ctrl+Q` 退出并保存工作区/历史/书签，若配置了图谱则同时 ingest。
+
+## 快捷键
+
+| 键 | 作用 |
+| --- | --- |
+| `Ctrl+L` | 地址栏（无 scheme 的 localhost/127.0.0.1 补 `http://`，其余补 `https://`） |
+| `Ctrl+F` | 页内查找（DOM `<mark>` 高亮 + `scrollIntoView`，Enter 下一个） |
+| `Ctrl+Shift+P` | 命令面板（17 命令：平铺/查找/历史/书签/标签页/图谱/缩放/退出等） |
+| `Ctrl+H` | 历史面板（倒序、最多 8 条、大小写不敏感匹配 url/title） |
+| `Ctrl+B` | 书签面板（Enter 打开，Esc 取消） |
+| `Ctrl+D` | 切换当前页书签 |
+| `Ctrl+T` | 新标签页（新建一组窗格 URL 快照） |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 下一个 / 上一个标签页 |
+| `Ctrl+W` | 关闭当前标签页（仅剩一个时忽略） |
+| `Ctrl+G` | browse-graph 图谱搜索面板（Enter 搜索 → Enter 打开命中） |
+| `Alt+Left` / `Alt+Right` / `Ctrl+R` | 后退 / 前进 / 重载 |
+| `Ctrl+Shift+H/V/W`、`Alt+H/J/K/L`、`Ctrl+Shift+=/-` | 平铺分割 / 关闭 / 焦点 / 缩放比例 |
+| `Ctrl+C/V/X/A` | 页面与自绘输入框的剪贴板操作 |
+| `Ctrl+Q` | 退出（保存状态） |
+
+文本输入模式下全局 chord 仍生效；`Esc` 关闭面板/菜单/overlay 并回到 Normal。
+
+## embedder controls（自绘叠加层）
+
+`LaunchDelegate::show_embedder_control` 处理 Servo 的全部 7 种 `EmbedderControl` 变体，状态机复用 `crates/shell-widgets`（`SelectPopup` / `ColorPicker` / `SimpleDialog` / `FilePicker` / `Tooltip`），由 `App::overlay` 在画布叠加层自绘并拦截键鼠：
+
+| 控件 | 键鼠 | 提交语义 | 日志 |
+| --- | --- | --- | --- |
+| `<select>`（单选/多选） | ↑↓ 移动，Space 多选切换，Enter 提交，Esc 取消 | `select(option.id)` + `submit()`（id 为扁平化索引，与 Servo `list_of_options().enumerate()` 一致） | `select open pane=… options=N …` / `select submit pane=… ids=[…] index=… label="…"` |
+| `<input type=color>` | 方向键在 16 色调色板移动，Enter 提交，Esc 取消 | `select(Some("#rrggbb"))` + `submit()`；取消 `select(None)` + `submit()` | `color picker control pane=… color=#rrggbb` / `color picker submit pane=… value=#rrggbb rgb=(r,g,b)` |
+| `<input type=file>` | 输入路径（`;` 分隔多个），Enter 提交，Esc 取消 | `select(&paths)` + `submit()` | `file picker control pane=… multiple=… directory=… filters=[…]` / `file picker submit pane=… paths=[…]` |
+| `alert()` / `confirm()` / `prompt()` | Enter / Esc，prompt 可先输入文本 | `confirm()` / `dismiss()`；prompt 先 `set_current_value` 再 `confirm()` | `dialog control pane=… kind=Alert\|Confirm\|Prompt message="…"` / `dialog confirm pane=… kind=Prompt value="…"` |
+| tooltip（`<img alt>` 悬停） | 鼠标移出自动隐藏 | — | `tooltip control pane=… text="…"` / `tooltip show …` / `tooltip hide …` |
+
+说明：
+
+- Servo `EmbedderControl::Tooltip` 只由 `<img alt>` 悬停触发（`title` 属性不触发）。
+- Servo 的 `<input type=color>` 选择响应只 `set_value`、不派发 `change` 事件，页面需读 `input.value`（回归脚本用 probe 按钮验证）。
+- Servo v0.9.0 的 `<select>` 有个 fork 修掉的 bug：`HTMLSelectElement::handle_event` 写成 `!= "blur"`，导致 `show_menu` 后紧跟的 focus 事件立刻把下拉控件隐藏；补丁见 `servo-core/fork/0006-gate3-select-hide-control-on-blur.patch`（上游 main 已改为 `== "blur"`）。
+
+## 历史 / 书签 / 标签页
+
+- 文件位置：`--history` / `--bookmarks` 显式指定，或由 `--workspace` 派生 `<workspace>.history.json` / `<workspace>.bookmarks.json`。
+- 历史：`record_visit` 每帧按当前 URL 去重记录，标题异步回填（`history title url=… title="…"`）；`pending_nav`（900ms）守卫避免导航/切标签瞬间的旧 URL/旧标题污染历史与标签标题。
+- 书签：`Ctrl+D` 切换，`Ctrl+B` 面板选择。
+- 标签页：`TabState { title, urls: Vec<(PaneId, String)>, focused }`，新建标签保留当前页为初始 URL；切换时 `load_tab` 重载各窗格并更新 `current_url`/`pane.url`。
+- 退出时保存并打印 `history saved path=… count=N` / `bookmarks saved path=… count=N`。
+
+## browse-graph 联动
+
+配置 `--graph-spool DIR --graph-root DIR --bg-cli PATH` 后：
+
+1. **写入 Spool**（`SpoolWriter`）：每次新增访问（`record_visit`）在页面 `complete` 且标题非空后，`eval_js` 取 `document.body.innerText.slice(0, 4000)`，写一行 Envelope `{stream_id, producer_epoch, event_seq, kind:"visit", crc32, body}`；`body` 含 `node_id`（`n-{epoch:04}-{seq:06}`）、`url`、`title`、`text`、`semantic_hash`（`sha256:` + 文本 sha256）、`actor:"human"`、`lease_epoch:1`，以及 `parent` / `edge_type`（`LINK_CLICK` 默认；从历史/书签/图谱命中打开时为 `REOPEN_FROM_GRAPH`）。CRC32 覆盖**按键排序的规范 JSON**（依赖树启用 `serde_json/preserve_order`，故显式递归排序），与 browse-graph 的 `canonical_body_bytes` 一致。日志：`graph spool ready dir=… stream=… epoch=1 next_seq=1`、`graph spool visit stream=… epoch=… seq=… node=… url=… title="…" text_len=… parent=… edge=…`。
+2. **Ingest**：`run_graph_ingest()` 调 `bg-cli --root DIR ingest <spool>`（`Ctrl+G` 打开面板前与退出时各一次），日志 `graph ingest status=Some(0) output="ingest: events=… visits=… … crc_fail=0 … → ledger_seq=…"`。
+3. **搜索**：`Ctrl+G` 打开 `InputMode::Graph` 面板；键入查询回车执行 `bg-cli --root DIR search --json --limit 8 <q>`，解析 JSON 数组为命中列表（日志 `graph search query="…" hits=N`、`graph hit index=… node=… title="…" url=… snippet="…"`）；↑↓ 选择、再回车打开命中（`graph select url=…`，导航并打 `REOPEN_FROM_GRAPH` 边）。
+
+未配置时相关功能静默跳过（`graph ingest skipped no bg-cli/graph-root/graph-spool`），不影响其余功能。
+
+## 构建
+
+### Linux（WSL2 / Ubuntu 24.04）
+
+依赖 servo fork 补丁源（`servo-core` 的 v0.9.0 + 补丁链，含 `0006` select 修复）：
+
+```bash
+# 1) servo fork 源（也可用 servo-core/fork/build-servoshell-linux.sh 的 clone 逻辑）
+git clone --depth 1 --branch v0.9.0 https://github.com/servo/servo.git /root/g0c/servo
+# … 按 servo-core/fork/README.md 顺序应用 0001–0006 / gate 补丁 …
+
+# 2) 构建（离线增量）
+export CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_TARGET_DIR=/root/g0c/target-linux
+cargo build --offline -j 3 \
+  --config 'patch.crates-io.servo.path="/root/g0c/servo/components/servo"'
+```
+
+`cargo build` 产物在 `$CARGO_TARGET_DIR/debug/shell-launch`。系统依赖（Ubuntu 24.04）：`build-essential clang cmake g++ gperf llvm-dev m4 xorg-dev libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-0 libxkbcommon0 libgl1-mesa-dri libegl1-mesa-dev libgles2-mesa-dev libdbus-1-dev libfreetype6-dev libharfbuzz-dev libglib2.0-dev libudev-dev libunwind-dev liblzma-dev libvulkan1` 及 gstreamer 开发包（完整列表见 `.github/workflows/release.yml` 的 `build-linux-shell-launch` job）。
+
+### Windows（x86_64-pc-windows-msvc）
+
+仓库内脚本 [`build-windows.ps1`](build-windows.ps1)（即本地使用的 `build-shell-launch-win.ps1` 的入库版本）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\shell-launch\build-windows.ps1 `
+  -ForkPath D:\capy-build\g0-fork\servo `
+  -MozjsArchive D:\capy-build\mozjs-archive\libmozjs-x86_64-pc-windows-msvc.tar.gz `
+  -TargetDir D:\capy-build\servo-target
+```
+
+要点：
+
+- 需要 VS 2022 BuildTools（`vcvars64.bat` 注入环境）、`MOZJS_ARCHIVE` 预编译 Spidermonkey（`mozjs_sys` 内置 curl 在受限 DNS 下会回退源码构建并因 target 目录名不是 `target` 而 panic）。
+- fork 源在 Windows 需按 `servo-core/fork/README.md` 的「Windows 侧重建记录」应用补丁（`g3b` 两处 `webview.rs` 手动合并）。
+- 产物：`<TargetDir>\debug\shell-launch.exe`（单文件，依赖系统 DLL + VC++ 运行库）。
+- 源码副本目录避开中文路径（脚本在仓库副本或 `D:\capy-build\hs-win` 上构建均可）。
+
+### 发布
+
+`release.yml` 在 tag `v*` 时构建并上传：
+
+- `human-shell-x86_64-pc-windows-msvc.zip`（`winit-smoke.exe`）
+- `human-shell-x86_64-unknown-linux-gnu.tar.gz`（Linux `shell-launch`，基于 servo-core fork 补丁链）
+- `SHA256SUMS.txt`（`sha256sum` 全部资产）
+
+Windows 的 `shell-launch.exe` 因需本地 fork 构建环境，体积约 180MB，历史上由本机构建后经 GitHub API 补传到 Release（见 `CHANGELOG.md`）。
+
+## 测试
+
+```bash
+# 单元测试（5 个：select 扁平化/颜色十六进制、历史与书签过滤、URL 规范化、IME 状态机、Spool Envelope+CRC+规范 JSON）
+cargo test --offline --bin shell-launch
+
+# WSL2 Xvfb 回归（约 75s；需要 xvfb、xdotool、xdpyinfo、curl、python3）
+SHELL_LAUNCH_BIN=/root/g0c/target-linux/debug/shell-launch ./regression.sh
+# 追加 MCP Handoff Dock 断言
+SHELL_LAUNCH_BIN=… SHELL_LAUNCH_MCP=/root/g3/bin/browserd-mcp SHELL_LAUNCH_BRIDGE=/root/g3/bin/servo-bridge ./regression.sh
+# 追加 browse-graph 联动断言（SHELL_LAUNCH_BG_CLI 指向 bg-cli 时自动启用）
+SHELL_LAUNCH_BIN=… SHELL_LAUNCH_BG_CLI=/root/g3/bin/bg-cli ./regression.sh
+
+# Windows 原生输入自动化（拖选/剪贴板/右键菜单/IME/地址栏/历史/Ctrl+Q 及本轮新功能）
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\shell-launch\win-input-test.ps1 -Exe D:\capy-build\servo-target\debug\shell-launch.exe
+```
+
+回归脚本覆盖：上屏/缩放重排/历史/查找高亮/多窗格合成/命令面板/平铺/工作区/交互空闲 `Ctrl+Q`、IME 与右键菜单/剪贴板/链接、embedder controls（select/color/file/alert/confirm/prompt/tooltip）、历史与书签面板、标签页新建/切换/关闭、可选图谱 Spool→ingest→search→open 闭环（含 `bg-cli stats` 与 `bg-cli search --json`）。
+
+## 已知限制
+
+- WebGL external image 不可用（`connection()/adapter()` 返回 `None`）。
+- 统计日志每帧回读窗口帧缓冲（`composite`/`present` 的像素计数依赖它），未做零回读统计。
+- 中文输入依赖系统 CJK 字体；IME 预编辑浮层为自绘提示框（真实候选窗由系统 IME 绘制），候选框仅通过 `set_ime_cursor_area` 定位。
+- 文件选择器为路径输入框（无系统文件对话框）；prompt 为单行输入。
+- 标签页按窗格 URL 集合保存/重载，不是独立进程级隔离；历史/书签为纯 JSON 文件，无同步。
+- 回归中 `<input type=color>` 无 `change` 事件，由页面 probe 读值验证。

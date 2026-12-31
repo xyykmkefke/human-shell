@@ -13,6 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -26,16 +27,19 @@ use euclid::Scale;
 use gleam::gl;
 use serde_json::{json, Value};
 use servo::{
-    ClipboardDelegate, Code, CompositionEvent, CompositionState, ContextMenu, ContextMenuAction,
-    ContextMenuItem, DevicePoint, EmbedderControl, EmbedderControlId, ImeEvent, InputEvent,
-    KeyState, KeyboardEvent, Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
-    MouseMoveEvent, RenderingContext, ServoBuilder, StringRequest, WebView, WebViewBuilder,
-    WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    ClipboardDelegate, Code, ColorPicker as ServoColorPicker, CompositionEvent, CompositionState,
+    ContextMenu, ContextMenuAction, ContextMenuItem, DevicePoint, EmbedderControl,
+    EmbedderControlId, FilePicker as ServoFilePicker, ImeEvent, InputEvent, KeyState,
+    KeyboardEvent, Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
+    MouseMoveEvent, RenderingContext, RgbColor, SelectElement, SelectElementOptionOrOptgroup,
+    ServoBuilder, SimpleDialog as ServoSimpleDialog, StringRequest, TooltipControl, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use shell_app::{Action, Keymap, ShellSession};
 use shell_compositor::SurfaceSpec;
 use shell_hud::PaletteState;
 use shell_tiling::{PaneId, PaneTransform, Rect};
+use shell_widgets as widgets;
 use surfman::{
     Connection, ContextAttributeFlags, ContextAttributes, GLApi, GLVersion, SurfaceAccess,
     SurfaceType,
@@ -69,6 +73,12 @@ struct Cli {
     bridge: Option<String>,
     spool: Option<String>,
     auto_release_ms: u64,
+    bookmarks: Option<String>,
+    history: Option<String>,
+    graph_spool: Option<String>,
+    graph_stream: Option<String>,
+    graph_root: Option<String>,
+    bg_cli: Option<String>,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -82,6 +92,12 @@ fn parse_cli() -> Result<Cli, String> {
         bridge: None,
         spool: None,
         auto_release_ms: 1500,
+        bookmarks: None,
+        history: None,
+        graph_spool: None,
+        graph_stream: None,
+        graph_root: None,
+        bg_cli: None,
     };
     let mut args = std::env::args().skip(1);
     let mut url_set = false;
@@ -116,10 +132,30 @@ fn parse_cli() -> Result<Cli, String> {
                     .parse()
                     .map_err(|_| format!("bad --auto-release-ms: {v}"))?;
             }
+            "--bookmarks" => {
+                cli.bookmarks = Some(args.next().ok_or("--bookmarks requires a value")?);
+            }
+            "--history" => {
+                cli.history = Some(args.next().ok_or("--history requires a value")?);
+            }
+            "--graph-spool" => {
+                cli.graph_spool = Some(args.next().ok_or("--graph-spool requires a value")?);
+            }
+            "--graph-stream" => {
+                cli.graph_stream = Some(args.next().ok_or("--graph-stream requires a value")?);
+            }
+            "--graph-root" => {
+                cli.graph_root = Some(args.next().ok_or("--graph-root requires a value")?);
+            }
+            "--bg-cli" => {
+                cli.bg_cli = Some(args.next().ok_or("--bg-cli requires a value")?);
+            }
             "-h" | "--help" => {
                 println!(
                     "usage: shell-launch [url] [--frames N] [--seconds S] [--title TEXT]\n  \
-                     [--workspace PATH] [--mcp PATH --bridge PATH --spool DIR] [--auto-release-ms N]\n  \
+                     [--workspace PATH] [--bookmarks PATH] [--history PATH]\n  \
+                     [--graph-spool DIR] [--graph-stream ID] [--graph-root DIR] [--bg-cli PATH]\n  \
+                     [--mcp PATH --bridge PATH --spool DIR] [--auto-release-ms N]\n  \
                      url defaults to about:blank"
                 );
                 std::process::exit(0);
@@ -237,6 +273,12 @@ struct PaneControls {
     ime_id: Option<EmbedderControlId>,
     ime_area: Option<(i32, i32, i32, i32)>,
     menu: Option<ContextMenu>,
+    select: Option<SelectElement>,
+    color: Option<ServoColorPicker>,
+    file: Option<ServoFilePicker>,
+    dialog: Option<(EmbedderControlId, ServoSimpleDialog)>,
+    tooltip: Option<TooltipControl>,
+    hidden: Vec<EmbedderControlId>,
 }
 
 struct LaunchDelegate {
@@ -261,6 +303,7 @@ impl WebViewDelegate for LaunchDelegate {
         }
     }
     fn show_embedder_control(&self, _: WebView, control: EmbedderControl) {
+        let control_id = control.id();
         match control {
             EmbedderControl::InputMethod(ime) => {
                 let pos = ime.position();
@@ -294,17 +337,97 @@ impl WebViewDelegate for LaunchDelegate {
                 ));
                 self.controls.borrow_mut().menu = Some(menu);
             }
-            _ => {
-                log(&format!("embedder control ignored pane={}", self.pane.0));
+            EmbedderControl::SelectElement(select) => {
+                let pos = select.position();
+                log(&format!(
+                    "select control pane={} position=({},{},{},{}) options={} multiple={}",
+                    self.pane.0,
+                    pos.min.x,
+                    pos.min.y,
+                    pos.width(),
+                    pos.height(),
+                    select.options().len(),
+                    select.allow_select_multiple()
+                ));
+                self.controls.borrow_mut().select = Some(select);
+            }
+            EmbedderControl::ColorPicker(picker) => {
+                let pos = picker.position();
+                log(&format!(
+                    "color picker control pane={} position=({},{},{},{}) color={}",
+                    self.pane.0,
+                    pos.min.x,
+                    pos.min.y,
+                    pos.width(),
+                    pos.height(),
+                    picker
+                        .current_color()
+                        .map(hex_from_rgb)
+                        .unwrap_or_else(|| "none".to_string())
+                ));
+                self.controls.borrow_mut().color = Some(picker);
+            }
+            EmbedderControl::FilePicker(picker) => {
+                let filters: Vec<String> = picker
+                    .filter_patterns()
+                    .iter()
+                    .map(|f| f.0.clone())
+                    .collect();
+                log(&format!(
+                    "file picker control pane={} multiple={} directory={} filters={:?} current={}",
+                    self.pane.0,
+                    picker.allow_select_multiple(),
+                    picker.select_directory(),
+                    filters,
+                    picker.current_paths().len()
+                ));
+                self.controls.borrow_mut().file = Some(picker);
+            }
+            EmbedderControl::SimpleDialog(dialog) => {
+                let kind = match &dialog {
+                    ServoSimpleDialog::Alert(_) => "Alert",
+                    ServoSimpleDialog::Confirm(_) => "Confirm",
+                    ServoSimpleDialog::Prompt(_) => "Prompt",
+                };
+                log(&format!(
+                    "dialog control pane={} kind={} message={:?}",
+                    self.pane.0,
+                    kind,
+                    dialog.message()
+                ));
+                self.controls.borrow_mut().dialog = Some((control_id, dialog));
+            }
+            EmbedderControl::Tooltip(tooltip) => {
+                log(&format!(
+                    "tooltip control pane={} text={:?}",
+                    self.pane.0, tooltip.text
+                ));
+                self.controls.borrow_mut().tooltip = Some(tooltip);
             }
         }
     }
     fn hide_embedder_control(&self, _: WebView, control_id: EmbedderControlId) {
         let mut c = self.controls.borrow_mut();
+        c.hidden.push(control_id);
         if c.ime_id == Some(control_id) {
             c.ime_id = None;
             c.ime_area = None;
             log(&format!("ime control hidden pane={}", self.pane.0));
+        }
+        if c.tooltip.as_ref().map(|t| t.id) == Some(control_id) {
+            c.tooltip = None;
+        }
+        if c.select.as_ref().map(|s| s.id()) == Some(control_id) {
+            c.select = None;
+        }
+        if c.color.as_ref().map(|s| s.id()) == Some(control_id) {
+            c.color = None;
+        }
+        if c.file.as_ref().map(|s| s.id()) == Some(control_id) {
+            c.file = None;
+        }
+        if c.dialog.as_ref().map(|(id, _)| *id) == Some(control_id) {
+            c.dialog = None;
         }
         log(&format!(
             "embedder control hidden pane={} id={:?}",
@@ -1523,6 +1646,263 @@ fn draw_dock_canvas(
     );
 }
 
+fn flatten_select_options(options: &[SelectElementOptionOrOptgroup]) -> Vec<widgets::SelectOption> {
+    let mut out = Vec::new();
+    for item in options {
+        match item {
+            SelectElementOptionOrOptgroup::Option(opt) => out.push(widgets::SelectOption {
+                label: opt.label.clone(),
+                value: opt.id.to_string(),
+                disabled: opt.is_disabled,
+            }),
+            SelectElementOptionOrOptgroup::Optgroup { options, .. } => {
+                for opt in options {
+                    out.push(widgets::SelectOption {
+                        label: opt.label.clone(),
+                        value: opt.id.to_string(),
+                        disabled: opt.is_disabled,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+const COLOR_PALETTE: [(&str, (u8, u8, u8)); 16] = [
+    ("#000000", (0, 0, 0)),
+    ("#ffffff", (255, 255, 255)),
+    ("#ff0000", (255, 0, 0)),
+    ("#00ff00", (0, 255, 0)),
+    ("#0000ff", (0, 0, 255)),
+    ("#ffff00", (255, 255, 0)),
+    ("#00ffff", (0, 255, 255)),
+    ("#ff00ff", (255, 0, 255)),
+    ("#808080", (128, 128, 128)),
+    ("#c0c0c0", (192, 192, 192)),
+    ("#800000", (128, 0, 0)),
+    ("#008000", (0, 128, 0)),
+    ("#000080", (0, 0, 128)),
+    ("#808000", (128, 128, 0)),
+    ("#008080", (0, 128, 128)),
+    ("#800080", (128, 0, 128)),
+];
+
+fn hex_from_rgb(c: RgbColor) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.red, c.green, c.blue)
+}
+
+fn rgb_from_hex(raw: &str) -> Option<RgbColor> {
+    let s = raw.trim().trim_start_matches('#');
+    if s.len() != 6 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(RgbColor {
+        red: r,
+        green: g,
+        blue: b,
+    })
+}
+
+fn palette_index(hex: &str) -> Option<usize> {
+    COLOR_PALETTE
+        .iter()
+        .position(|(h, _)| h.eq_ignore_ascii_case(hex))
+}
+
+#[derive(Clone)]
+struct HistoryEntry {
+    url: String,
+    title: String,
+}
+
+#[derive(Clone)]
+struct Bookmark {
+    url: String,
+    title: String,
+}
+
+#[derive(Clone)]
+struct TabState {
+    title: String,
+    urls: Vec<(PaneId, String)>,
+    focused: PaneId,
+}
+
+struct SpoolWriter {
+    dir: PathBuf,
+    stream_id: String,
+    epoch: u64,
+    seq: u64,
+    segment: Option<std::fs::File>,
+}
+
+impl SpoolWriter {
+    fn open(dir: &str, stream: &str) -> Result<Self, String> {
+        let stream_dir = PathBuf::from(dir).join(stream);
+        std::fs::create_dir_all(&stream_dir)
+            .map_err(|e| format!("create {}: {e}", stream_dir.display()))?;
+        let mut max_epoch = 0u64;
+        let mut max_seq = 0u64;
+        if let Ok(entries) = std::fs::read_dir(&stream_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    for line in text.lines() {
+                        if let Ok(v) = serde_json::from_str::<Value>(line) {
+                            let epoch = v
+                                .get("producer_epoch")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0);
+                            let seq = v.get("event_seq").and_then(|x| x.as_u64()).unwrap_or(0);
+                            max_epoch = max_epoch.max(epoch);
+                            max_seq = max_seq.max(seq);
+                        }
+                    }
+                }
+            }
+        }
+        let epoch = if max_epoch == 0 && max_seq == 0 {
+            1
+        } else {
+            max_epoch + 1
+        };
+        log(&format!(
+            "graph spool ready dir={} stream={} epoch={} next_seq={}",
+            stream_dir.display(),
+            stream,
+            epoch,
+            max_seq + 1
+        ));
+        Ok(Self {
+            dir: stream_dir,
+            stream_id: stream.to_string(),
+            epoch,
+            seq: max_seq,
+            segment: None,
+        })
+    }
+
+    fn next_node_id(&self) -> String {
+        format!("n-{:04}-{:06}", self.epoch, self.seq + 1)
+    }
+
+    fn write_visit(&mut self, body: Value) -> Result<(u64, u64), String> {
+        if self.segment.is_none() {
+            let first = self.seq + 1;
+            let path = self.dir.join(format!("{first:010}.jsonl"));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| format!("open {}: {e}", path.display()))?;
+            self.segment = Some(file);
+        }
+        let canonical = canonical_json(&body);
+        let crc = format!("{:08x}", crc32fast::hash(&canonical));
+        self.seq += 1;
+        let envelope = json!({
+            "stream_id": self.stream_id,
+            "producer_epoch": self.epoch,
+            "event_seq": self.seq,
+            "kind": "visit",
+            "crc32": crc,
+            "body": body,
+        });
+        let line = format!(
+            "{}\n",
+            serde_json::to_string(&envelope).map_err(|e| format!("envelope: {e}"))?
+        );
+        use std::io::Write as _;
+        if let Some(file) = self.segment.as_mut() {
+            file.write_all(line.as_bytes())
+                .map_err(|e| format!("write: {e}"))?;
+            file.flush().map_err(|e| format!("flush: {e}"))?;
+        }
+        Ok((self.epoch, self.seq))
+    }
+}
+
+fn canonical_json(value: &Value) -> Vec<u8> {
+    fn sort_value(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let mut out = serde_json::Map::new();
+                for k in keys {
+                    out.insert(k.clone(), sort_value(&map[k]));
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => Value::Array(arr.iter().map(sort_value).collect()),
+            other => other.clone(),
+        }
+    }
+    serde_json::to_vec(&sort_value(value)).expect("body is a JSON value")
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Clone)]
+struct PendingVisit {
+    url: String,
+    parent: Option<String>,
+    edge_type: String,
+}
+
+#[derive(Clone)]
+struct GraphHit {
+    node_id: String,
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+fn filter_history(history: &[HistoryEntry], query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, e)| {
+            q.is_empty() || e.url.to_lowercase().contains(&q) || e.title.to_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    out.truncate(8);
+    out
+}
+
+fn filter_bookmarks(bookmarks: &[Bookmark], query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<usize> = bookmarks
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            q.is_empty() || e.url.to_lowercase().contains(&q) || e.title.to_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    out.truncate(8);
+    out
+}
+
 fn ime_composition(prev: &str, next: &str) -> Option<(CompositionState, String)> {
     if next.is_empty() {
         if prev.is_empty() {
@@ -1546,6 +1926,9 @@ enum InputMode {
     Address(String),
     Find(String),
     Palette,
+    History(String),
+    Bookmarks(String),
+    Graph(String),
 }
 
 #[derive(Clone)]
@@ -1562,6 +1945,69 @@ struct ContextMenuState {
     items: Vec<MenuEntry>,
     selected: usize,
     menu: Option<ContextMenu>,
+}
+
+struct SelectOverlay {
+    pane: PaneId,
+    control: SelectElement,
+    popup: widgets::SelectPopup,
+    multi: bool,
+    multi_selected: Vec<usize>,
+}
+
+struct ColorOverlay {
+    pane: PaneId,
+    control: ServoColorPicker,
+    picker: widgets::ColorPicker,
+    typing: bool,
+}
+
+struct DialogOverlay {
+    pane: PaneId,
+    id: EmbedderControlId,
+    control: ServoSimpleDialog,
+    dialog: widgets::SimpleDialog,
+}
+
+struct FileOverlay {
+    pane: PaneId,
+    control: ServoFilePicker,
+    picker: widgets::FilePicker,
+    input: String,
+    multiple: bool,
+    directory: bool,
+}
+
+enum Overlay {
+    Select(SelectOverlay),
+    Color(ColorOverlay),
+    Dialog(DialogOverlay),
+    File(FileOverlay),
+}
+
+impl Overlay {
+    fn control_id(&self) -> EmbedderControlId {
+        match self {
+            Overlay::Select(s) => s.control.id(),
+            Overlay::Color(c) => c.control.id(),
+            Overlay::Dialog(d) => d.id,
+            Overlay::File(f) => f.control.id(),
+        }
+    }
+    fn pane(&self) -> PaneId {
+        match self {
+            Overlay::Select(s) => s.pane,
+            Overlay::Color(c) => c.pane,
+            Overlay::Dialog(d) => d.pane,
+            Overlay::File(f) => f.pane,
+        }
+    }
+}
+
+struct TooltipState {
+    pane: PaneId,
+    id: EmbedderControlId,
+    tooltip: widgets::Tooltip,
 }
 
 struct App {
@@ -1616,7 +2062,25 @@ struct App {
     clipboard: Rc<ShellClipboard>,
     ime_preedit: String,
     ime_area_last: Option<(i32, i32, i32, i32)>,
+    ime_allowed: bool,
     context_menu: Option<ContextMenuState>,
+    overlay: Option<Overlay>,
+    tooltip: Option<TooltipState>,
+    history: Vec<HistoryEntry>,
+    bookmarks: Vec<Bookmark>,
+    history_path: Option<String>,
+    bookmarks_path: Option<String>,
+    tabs: Vec<TabState>,
+    active_tab: usize,
+    panel_selected: usize,
+    pending_nav: Option<(PaneId, String, Instant)>,
+    graph_spool: Option<SpoolWriter>,
+    pending_visit: Option<PendingVisit>,
+    last_node_id: Option<String>,
+    next_edge_type: Option<String>,
+    graph_hits: Vec<GraphHit>,
+    graph_selected: usize,
+    graph_query_last: Option<String>,
 }
 
 impl App {
@@ -1646,6 +2110,13 @@ impl App {
             ("cmd:split-v", "Split Vertical"),
             ("cmd:close", "Close Pane"),
             ("cmd:reload", "Reload Page"),
+            ("cmd:history", "History"),
+            ("cmd:bookmarks", "Bookmarks"),
+            ("cmd:new-tab", "New Tab"),
+            ("cmd:next-tab", "Next Tab"),
+            ("cmd:bookmark-add", "Bookmark This Page"),
+            ("cmd:graph-search", "Graph Search"),
+            ("cmd:graph-ingest", "Graph Ingest"),
             ("cmd:save", "Save Workspace"),
             ("cmd:quit", "Quit"),
         ] {
@@ -1671,7 +2142,30 @@ impl App {
             _ => (None, None, None),
         };
         let current_url = cli.url.clone();
-        Self {
+        let history_path = cli
+            .history
+            .clone()
+            .or_else(|| cli.workspace.as_ref().map(|w| format!("{w}.history.json")));
+        let bookmarks_path = cli.bookmarks.clone().or_else(|| {
+            cli.workspace
+                .as_ref()
+                .map(|w| format!("{w}.bookmarks.json"))
+        });
+        let graph_stream = cli
+            .graph_stream
+            .clone()
+            .unwrap_or_else(|| "shell-launch".to_string());
+        let graph_spool =
+            cli.graph_spool
+                .as_ref()
+                .and_then(|dir| match SpoolWriter::open(dir, &graph_stream) {
+                    Ok(w) => Some(w),
+                    Err(e) => {
+                        eprintln!("[shell-launch] graph spool disabled: {e}");
+                        None
+                    }
+                });
+        let mut app = Self {
             cli,
             session,
             keymap: Keymap::default_map(),
@@ -1723,8 +2217,29 @@ impl App {
             clipboard: Rc::new(ShellClipboard::new()),
             ime_preedit: String::new(),
             ime_area_last: None,
+            ime_allowed: true,
             context_menu: None,
-        }
+            overlay: None,
+            tooltip: None,
+            history: Vec::new(),
+            bookmarks: Vec::new(),
+            history_path,
+            bookmarks_path,
+            tabs: Vec::new(),
+            active_tab: 0,
+            panel_selected: 0,
+            pending_nav: None,
+            graph_spool,
+            pending_visit: None,
+            last_node_id: None,
+            next_edge_type: None,
+            graph_hits: Vec::new(),
+            graph_selected: 0,
+            graph_query_last: None,
+        };
+        app.load_history();
+        app.load_bookmarks();
+        app
     }
 
     fn auto_exit(&self) -> bool {
@@ -1779,6 +2294,9 @@ impl App {
             InputMode::Palette => {
                 format!("命令面板: {} — shell-launch", self.session.palette.query())
             }
+            InputMode::History(q) => format!("历史: {q} — shell-launch"),
+            InputMode::Bookmarks(q) => format!("书签: {q} — shell-launch"),
+            InputMode::Graph(q) => format!("图谱: {q} — shell-launch"),
             InputMode::Normal => {
                 if page.is_empty() {
                     format!(
@@ -1823,6 +2341,12 @@ impl App {
             ime_id: None,
             ime_area: None,
             menu: None,
+            select: None,
+            color: None,
+            file: None,
+            dialog: None,
+            tooltip: None,
+            hidden: Vec::new(),
         }));
         let delegate = Rc::new(LaunchDelegate {
             pane,
@@ -1965,6 +2489,38 @@ impl App {
             self.session.panes.len(),
             self.views.len()
         ));
+        let urls: Vec<(PaneId, String)> = self
+            .session
+            .layout()
+            .into_iter()
+            .map(|(pane, _)| {
+                let u = self
+                    .session
+                    .panes
+                    .iter()
+                    .find(|p| p.pane == pane)
+                    .map(|p| p.url.clone())
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| "about:blank".to_string());
+                (pane, u)
+            })
+            .collect();
+        let tab_title = self
+            .cli
+            .title
+            .clone()
+            .unwrap_or_else(|| "Tab 1".to_string());
+        let pane_count = urls.len();
+        self.tabs = vec![TabState {
+            title: tab_title,
+            urls,
+            focused,
+        }];
+        self.active_tab = 0;
+        log(&format!(
+            "tab init index=1/1 panes={pane_count} focused={}",
+            focused.0
+        ));
         self.refresh_title();
     }
 
@@ -1978,6 +2534,11 @@ impl App {
             view.delegate.complete.set(false);
             view.delegate.saw_progress.set(false);
             view.webview.load(url.clone());
+            self.pending_nav = Some((
+                focused,
+                url.to_string(),
+                Instant::now() + Duration::from_millis(900),
+            ));
         }
         self.current_url = url.to_string();
         if let Some(ps) = self.session.panes.iter_mut().find(|p| p.pane == focused) {
@@ -2082,6 +2643,13 @@ impl App {
             "cmd:split-v" => self.apply_action(Action::SplitVertical, "palette:split-v"),
             "cmd:close" => self.apply_action(Action::ClosePane, "palette:close"),
             "cmd:reload" => self.reload_focused(),
+            "cmd:history" => self.open_history(),
+            "cmd:bookmarks" => self.open_bookmarks(),
+            "cmd:new-tab" => self.new_tab(),
+            "cmd:next-tab" => self.switch_tab(1),
+            "cmd:bookmark-add" => self.toggle_bookmark(),
+            "cmd:graph-search" => self.open_graph(),
+            "cmd:graph-ingest" => self.run_graph_ingest(),
             "cmd:save" => self.save_workspace(),
             "cmd:quit" => {
                 log("palette -> quit");
@@ -2231,6 +2799,534 @@ impl App {
         }
     }
 
+    fn load_history(&mut self) {
+        let Some(path) = self.history_path.clone() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        self.history = arr
+            .iter()
+            .filter_map(|e| {
+                let url = e.get("url")?.as_str()?.to_string();
+                let title = e
+                    .get("title")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Some(HistoryEntry { url, title })
+            })
+            .collect();
+        log(&format!(
+            "history loaded path={} count={}",
+            path,
+            self.history.len()
+        ));
+    }
+
+    fn save_history(&mut self) {
+        let Some(path) = self.history_path.clone() else {
+            return;
+        };
+        let arr: Vec<Value> = self
+            .history
+            .iter()
+            .map(|e| json!({ "url": e.url, "title": e.title }))
+            .collect();
+        let body = Value::Array(arr).to_string();
+        match std::fs::write(&path, &body) {
+            Ok(()) => log(&format!(
+                "history saved path={} count={}",
+                path,
+                self.history.len()
+            )),
+            Err(e) => eprintln!("[shell-launch] history save failed: {e}"),
+        }
+    }
+
+    fn load_bookmarks(&mut self) {
+        let Some(path) = self.bookmarks_path.clone() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        self.bookmarks = arr
+            .iter()
+            .filter_map(|e| {
+                let url = e.get("url")?.as_str()?.to_string();
+                let title = e
+                    .get("title")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Some(Bookmark { url, title })
+            })
+            .collect();
+        log(&format!(
+            "bookmarks loaded path={} count={}",
+            path,
+            self.bookmarks.len()
+        ));
+    }
+
+    fn save_bookmarks(&mut self) {
+        let Some(path) = self.bookmarks_path.clone() else {
+            return;
+        };
+        let arr: Vec<Value> = self
+            .bookmarks
+            .iter()
+            .map(|e| json!({ "url": e.url, "title": e.title }))
+            .collect();
+        let body = Value::Array(arr).to_string();
+        match std::fs::write(&path, &body) {
+            Ok(()) => log(&format!(
+                "bookmarks saved path={} count={}",
+                path,
+                self.bookmarks.len()
+            )),
+            Err(e) => eprintln!("[shell-launch] bookmarks save failed: {e}"),
+        }
+    }
+
+    fn record_visit(&mut self, url: &str) {
+        if url.is_empty() || url == "about:blank" {
+            return;
+        }
+        let title = self
+            .focused_view()
+            .and_then(|v| v.webview.page_title())
+            .unwrap_or_default();
+        if let Some(last) = self.history.last_mut() {
+            if last.url == url {
+                return;
+            }
+        }
+        self.history.push(HistoryEntry {
+            url: url.to_string(),
+            title: title.clone(),
+        });
+        if self.history.len() > 200 {
+            self.history.remove(0);
+        }
+        log(&format!(
+            "history add url={url} title={title:?} count={}",
+            self.history.len()
+        ));
+        if self.graph_spool.is_some() {
+            let edge_type = self
+                .next_edge_type
+                .take()
+                .unwrap_or_else(|| "LINK_CLICK".to_string());
+            self.pending_visit = Some(PendingVisit {
+                url: url.to_string(),
+                parent: self.last_node_id.clone(),
+                edge_type,
+            });
+        }
+    }
+
+    fn update_titles(&mut self, page_title: &str) {
+        let url = self.current_url.clone();
+        if let Some(last) = self.history.last_mut() {
+            if last.url == url && last.title != page_title {
+                last.title = page_title.to_string();
+                log(&format!("history title url={url} title={page_title:?}"));
+            }
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if tab.title != page_title {
+                tab.title = page_title.to_string();
+                log(&format!(
+                    "tab title index={}/{} title={page_title:?}",
+                    self.active_tab + 1,
+                    self.tabs.len()
+                ));
+            }
+        }
+    }
+
+    fn save_current_tab(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let focused = self.focused_pane();
+        let mut urls: Vec<(PaneId, String)> = Vec::new();
+        for (pane, _) in self.session.layout() {
+            let url = self
+                .views
+                .iter()
+                .find(|v| v.pane == pane)
+                .and_then(|v| v.webview.url().map(|u| u.to_string()))
+                .filter(|u| !u.is_empty())
+                .or_else(|| {
+                    self.session
+                        .panes
+                        .iter()
+                        .find(|p| p.pane == pane)
+                        .map(|p| p.url.clone())
+                })
+                .unwrap_or_else(|| "about:blank".to_string());
+            urls.push((pane, url));
+        }
+        let title = self
+            .focused_view()
+            .and_then(|v| v.webview.page_title())
+            .unwrap_or_default();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.urls = urls;
+            tab.focused = focused;
+            if !title.is_empty() {
+                tab.title = title;
+            }
+        }
+    }
+
+    fn load_tab(&mut self, index: usize, why: &str) {
+        let Some(tab) = self.tabs.get(index).cloned() else {
+            return;
+        };
+        self.active_tab = index;
+        let layout = self.session.layout();
+        let mut urls: Vec<String> = Vec::new();
+        for (pane, _) in &layout {
+            let target = tab
+                .urls
+                .iter()
+                .find(|(p, _)| p == pane)
+                .map(|(_, u)| u.clone())
+                .unwrap_or_else(|| "about:blank".to_string());
+            urls.push(target.clone());
+            if let Some(view) = self.views.iter().find(|v| v.pane == *pane) {
+                let current = view
+                    .webview
+                    .url()
+                    .map(|u| u.to_string())
+                    .unwrap_or_default();
+                if current != target {
+                    view.delegate.complete.set(false);
+                    view.delegate.saw_progress.set(false);
+                    let url = normalize_url(&target)
+                        .unwrap_or_else(|| Url::parse("about:blank").expect("about:blank"));
+                    view.webview.load(url);
+                    if let Some(ps) = self.session.panes.iter_mut().find(|p| p.pane == *pane) {
+                        ps.url = target.clone();
+                    }
+                }
+            }
+        }
+        if layout.iter().any(|(p, _)| *p == tab.focused) {
+            self.session.focus(tab.focused);
+            self.sync_views();
+        }
+        self.current_url = tab
+            .urls
+            .iter()
+            .find(|(p, _)| *p == tab.focused)
+            .map(|(_, u)| u.clone())
+            .unwrap_or_else(|| "about:blank".to_string());
+        log(&format!(
+            "tab {why} index={}/{} title={:?} focused={} urls={:?}",
+            index + 1,
+            self.tabs.len(),
+            tab.title,
+            tab.focused.0,
+            urls
+        ));
+        if layout.iter().any(|(p, _)| *p == tab.focused) {
+            self.pending_nav = Some((
+                tab.focused,
+                self.current_url.clone(),
+                Instant::now() + Duration::from_millis(900),
+            ));
+        }
+        self.refresh_title();
+    }
+
+    fn new_tab(&mut self) {
+        if self.tabs.is_empty() {
+            log("tab new ignored no-tabs");
+            return;
+        }
+        self.save_current_tab();
+        let focused = self.focused_pane();
+        self.tabs.push(TabState {
+            title: "New Tab".to_string(),
+            urls: vec![(focused, "about:blank".to_string())],
+            focused,
+        });
+        let idx = self.tabs.len() - 1;
+        self.load_tab(idx, "new");
+        log(&format!("tab new count={}", self.tabs.len()));
+    }
+
+    fn switch_tab(&mut self, delta: i32) {
+        if self.tabs.len() <= 1 {
+            log(&format!(
+                "tab switch ignored single index=1/{}",
+                self.tabs.len().max(1)
+            ));
+            return;
+        }
+        self.save_current_tab();
+        let n = self.tabs.len() as i32;
+        let next = ((self.active_tab as i32 + delta).rem_euclid(n)) as usize;
+        self.load_tab(next, "switch");
+    }
+
+    fn close_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            log(&format!(
+                "tab close ignored single index=1/{}",
+                self.tabs.len().max(1)
+            ));
+            return;
+        }
+        self.save_current_tab();
+        let removed = self.tabs.remove(self.active_tab);
+        let next = self.active_tab.min(self.tabs.len() - 1);
+        self.load_tab(next, "close");
+        log(&format!(
+            "tab closed title={:?} remaining={}",
+            removed.title,
+            self.tabs.len()
+        ));
+    }
+
+    fn open_history(&mut self) {
+        self.panel_selected = 0;
+        self.mode = InputMode::History(String::new());
+        self.refresh_title();
+        log(&format!("history open entries={}", self.history.len()));
+    }
+
+    fn open_bookmarks(&mut self) {
+        self.panel_selected = 0;
+        self.mode = InputMode::Bookmarks(String::new());
+        self.refresh_title();
+        log(&format!("bookmarks open entries={}", self.bookmarks.len()));
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let url = self.current_url.clone();
+        if url.is_empty() || url == "about:blank" {
+            log("bookmark ignored blank");
+            return;
+        }
+        let title = self
+            .focused_view()
+            .and_then(|v| v.webview.page_title())
+            .unwrap_or_default();
+        if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
+            let b = self.bookmarks.remove(pos);
+            log(&format!(
+                "bookmark remove url={} count={}",
+                b.url,
+                self.bookmarks.len()
+            ));
+        } else {
+            self.bookmarks.push(Bookmark {
+                url: url.clone(),
+                title: title.clone(),
+            });
+            log(&format!(
+                "bookmark add url={url} title={title:?} count={}",
+                self.bookmarks.len()
+            ));
+        }
+        self.ui_dirty = true;
+    }
+
+    fn mode_query_graph(&self) -> String {
+        match &self.mode {
+            InputMode::Graph(q) => q.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn open_graph(&mut self) {
+        self.graph_hits.clear();
+        self.graph_selected = 0;
+        self.graph_query_last = None;
+        self.run_graph_ingest();
+        self.mode = InputMode::Graph(String::new());
+        self.refresh_title();
+        log("graph open");
+    }
+
+    fn run_graph_search(&mut self, query: &str) {
+        let Some(bg) = self.cli.bg_cli.clone() else {
+            log("graph search unavailable no bg-cli");
+            return;
+        };
+        let root = self
+            .cli
+            .graph_root
+            .clone()
+            .unwrap_or_else(|| ".".to_string());
+        let q = query.trim();
+        if q.is_empty() {
+            log("graph search empty query");
+            return;
+        }
+        let out = Command::new(&bg)
+            .args(["--root", &root, "search", "--json", "--limit", "8", q])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                let hits: Vec<GraphHit> = serde_json::from_str::<Value>(&stdout)
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|h| {
+                                Some(GraphHit {
+                                    node_id: h.get("node_id")?.as_str()?.to_string(),
+                                    title: h
+                                        .get("title")
+                                        .and_then(|t| t.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    url: h.get("url")?.as_str()?.to_string(),
+                                    snippet: h
+                                        .get("snippet")
+                                        .and_then(|t| t.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                log(&format!("graph search query={q:?} hits={}", hits.len()));
+                for (i, h) in hits.iter().enumerate() {
+                    let snippet: String = h.snippet.chars().take(60).collect();
+                    log(&format!(
+                        "graph hit index={i} node={} title={:?} url={} snippet={snippet:?}",
+                        h.node_id, h.title, h.url
+                    ));
+                }
+                self.graph_hits = hits;
+                self.graph_selected = 0;
+                self.graph_query_last = Some(query.to_string());
+                self.ui_dirty = true;
+            }
+            Ok(o) => {
+                log(&format!(
+                    "graph search failed status={:?} stderr={:?}",
+                    o.status.code(),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ));
+            }
+            Err(e) => log(&format!("graph search spawn failed: {e}")),
+        }
+    }
+
+    fn run_graph_ingest(&mut self) {
+        let (Some(bg), Some(root), Some(spool)) = (
+            self.cli.bg_cli.clone(),
+            self.cli.graph_root.clone(),
+            self.cli.graph_spool.clone(),
+        ) else {
+            log("graph ingest skipped no bg-cli/graph-root/graph-spool");
+            return;
+        };
+        let out = Command::new(&bg)
+            .args(["--root", &root, "ingest", &spool])
+            .output();
+        match out {
+            Ok(o) => {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                let line = stdout.lines().last().unwrap_or("").trim().to_string();
+                log(&format!(
+                    "graph ingest status={:?} output={:?}",
+                    o.status.code(),
+                    line
+                ));
+            }
+            Err(e) => log(&format!("graph ingest failed: {e}")),
+        }
+    }
+
+    fn flush_spool_visit(&mut self, servo: &servo::Servo, focused: PaneId) {
+        let Some(pending) = self.pending_visit.clone() else {
+            return;
+        };
+        if self.graph_spool.is_none() {
+            self.pending_visit = None;
+            return;
+        }
+        let (title, text) = {
+            let Some(view) = self.views.iter().find(|v| v.pane == focused) else {
+                return;
+            };
+            if !view.delegate.complete.get() {
+                return;
+            }
+            let title = view.webview.page_title().unwrap_or_default();
+            if title.is_empty() {
+                return;
+            }
+            let text = eval_js(
+                &view.webview,
+                servo,
+                "document.body ? document.body.innerText.slice(0, 4000) : ''",
+                600,
+            )
+            .unwrap_or_default();
+            (title, text)
+        };
+        let Some(node_id) = self.graph_spool.as_ref().map(|w| w.next_node_id()) else {
+            return;
+        };
+        let mut body = json!({
+            "node_id": node_id,
+            "url": pending.url,
+            "title": title,
+            "text": text,
+            "semantic_hash": format!("sha256:{}", sha256_hex(text.as_bytes())),
+            "actor": "human",
+            "lease_epoch": 1,
+        });
+        if let Some(parent) = &pending.parent {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("parent".to_string(), json!(parent));
+                obj.insert("edge_type".to_string(), json!(pending.edge_type));
+            }
+        }
+        let text_len = text.chars().count();
+        let mut logged = None;
+        if let Some(writer) = self.graph_spool.as_mut() {
+            match writer.write_visit(body) {
+                Ok((epoch, seq)) => {
+                    logged = Some(format!(
+                        "graph spool visit stream={} epoch={epoch} seq={seq} node={node_id} url={} title={:?} text_len={text_len} parent={} edge={}",
+                        writer.stream_id,
+                        pending.url,
+                        title,
+                        pending.parent.as_deref().unwrap_or("none"),
+                        pending.edge_type
+                    ));
+                }
+                Err(e) => eprintln!("[shell-launch] graph spool write failed: {e}"),
+            }
+        }
+        if let Some(line) = logged {
+            log(&line);
+            self.last_node_id = Some(node_id);
+        }
+        self.pending_visit = None;
+    }
+
     fn chord(&self, key: &Key) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
         if self.modifiers.control_key() {
@@ -2246,6 +3342,8 @@ impl App {
             Key::Character(c) => c.to_uppercase().to_string(),
             Key::Named(NamedKey::Enter) => "Enter".into(),
             Key::Named(NamedKey::Escape) => "Escape".into(),
+            Key::Named(NamedKey::Tab) => "Tab".into(),
+            Key::Named(NamedKey::Delete) => "Delete".into(),
             _ => return None,
         };
         parts.push(k);
@@ -2254,6 +3352,10 @@ impl App {
 
     fn on_key(&mut self, key: Key, repeat: bool) {
         self.ui_dirty = true;
+        if self.overlay.is_some() {
+            self.on_overlay_key(key);
+            return;
+        }
         if matches!(self.mode, InputMode::Normal) && self.context_menu.is_some() {
             match &key {
                 Key::Named(NamedKey::ArrowDown) => {
@@ -2366,9 +3468,44 @@ impl App {
                 }
             }
             if let Some(chord) = self.chord(&key) {
-                if chord == "Ctrl+L" {
-                    self.open_address();
-                    return;
+                match chord.as_str() {
+                    "Ctrl+L" => {
+                        self.open_address();
+                        return;
+                    }
+                    "Ctrl+T" => {
+                        self.new_tab();
+                        return;
+                    }
+                    "Ctrl+Tab" => {
+                        self.switch_tab(1);
+                        return;
+                    }
+                    "Ctrl+Shift+Tab" => {
+                        self.switch_tab(-1);
+                        return;
+                    }
+                    "Ctrl+W" => {
+                        self.close_tab();
+                        return;
+                    }
+                    "Ctrl+H" => {
+                        self.open_history();
+                        return;
+                    }
+                    "Ctrl+B" => {
+                        self.open_bookmarks();
+                        return;
+                    }
+                    "Ctrl+D" => {
+                        self.toggle_bookmark();
+                        return;
+                    }
+                    "Ctrl+G" => {
+                        self.open_graph();
+                        return;
+                    }
+                    _ => {}
                 }
                 if let Some(action) = self.keymap.resolve(&chord) {
                     self.apply_action(action, &chord);
@@ -2569,6 +3706,13 @@ impl App {
     }
 
     fn handle_mouse_button(&mut self, state: ElementState, button: WinitMouseButton) {
+        if self.overlay.is_some() {
+            if state == ElementState::Pressed {
+                self.on_overlay_click(button);
+            }
+            self.ui_dirty = true;
+            return;
+        }
         if self.context_menu.is_some() {
             if state == ElementState::Pressed {
                 if button == WinitMouseButton::Left {
@@ -2676,8 +3820,75 @@ impl App {
         ));
     }
 
+    fn sync_ime_allowed(&mut self) {
+        let want = self.overlay.is_none();
+        if self.ime_allowed == want {
+            return;
+        }
+        self.ime_allowed = want;
+        if let Some(w) = &self.window {
+            let _ = w.set_ime_allowed(want);
+            log(&format!("ime allowed={want}"));
+        }
+    }
+
+    fn overlay_ime_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        match overlay {
+            Overlay::File(f) => f.input.push_str(text),
+            Overlay::Dialog(d) if matches!(d.dialog.kind, widgets::DialogKind::Prompt) => {
+                for x in text.chars() {
+                    d.dialog.type_char(x);
+                }
+            }
+            Overlay::Color(c) => {
+                let ch = text.trim_start_matches('#');
+                if !ch.is_empty() && ch.chars().all(|x| x.is_ascii_hexdigit()) {
+                    if !c.typing {
+                        c.picker.value.clear();
+                        c.typing = true;
+                    }
+                    for x in ch.chars() {
+                        if c.picker.value.len() < 7 {
+                            c.picker.value.push(x);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.ui_dirty = true;
+    }
+
     fn handle_ime(&mut self, ime: Ime) {
         self.ui_dirty = true;
+        if self.overlay.is_some() {
+            match ime {
+                Ime::Preedit(text, cursor) => {
+                    self.ime_preedit = text;
+                    log(&format!(
+                        "ime preedit overlay text={:?} cursor={cursor:?}",
+                        self.ime_preedit
+                    ));
+                }
+                Ime::Commit(text) => {
+                    log(&format!("ime commit overlay text={text:?}"));
+                    self.overlay_ime_text(&text);
+                    self.ime_preedit.clear();
+                }
+                Ime::Enabled => log("ime enabled"),
+                Ime::Disabled => {
+                    self.ime_preedit.clear();
+                    log("ime disabled");
+                }
+            }
+            return;
+        }
         let focused = self.focused_pane();
         match ime {
             Ime::Preedit(text, cursor) => match self.mode {
@@ -2715,6 +3926,9 @@ impl App {
                         InputMode::Address(_) => "address",
                         InputMode::Find(_) => "find",
                         InputMode::Palette => "palette",
+                        InputMode::History(_) => "history",
+                        InputMode::Bookmarks(_) => "bookmarks",
+                        InputMode::Graph(_) => "graph",
                         InputMode::Normal => "normal",
                     };
                     log(&format!("ime commit ui mode={mode_name} text={text:?}"));
@@ -2741,6 +3955,9 @@ impl App {
         match &mut self.mode {
             InputMode::Address(q) => q.push_str(text),
             InputMode::Find(q) => q.push_str(text),
+            InputMode::History(q) | InputMode::Bookmarks(q) | InputMode::Graph(q) => {
+                q.push_str(text)
+            }
             InputMode::Palette => {
                 let mut q = self.session.palette.query().to_string();
                 q.push_str(text);
@@ -2762,6 +3979,13 @@ impl App {
                 t
             }
             InputMode::Find(q) => {
+                let t = q.clone();
+                if cut {
+                    q.clear();
+                }
+                t
+            }
+            InputMode::History(q) | InputMode::Bookmarks(q) | InputMode::Graph(q) => {
                 let t = q.clone();
                 if cut {
                     q.clear();
@@ -2823,6 +4047,786 @@ impl App {
             .collect()
     }
 
+    fn pane_origin(&self, pane: PaneId) -> (i32, i32) {
+        self.session
+            .layout()
+            .into_iter()
+            .find(|(p, _)| *p == pane)
+            .map(|(_, r)| (r.x.round() as i32, r.y.round() as i32))
+            .unwrap_or((0, 0))
+    }
+
+    fn poll_controls(&mut self, _focused: PaneId) {
+        let mut new_select = None;
+        let mut new_color = None;
+        let mut new_file = None;
+        let mut new_dialog = None;
+        let mut new_tooltip = None;
+        let mut hidden: Vec<EmbedderControlId> = Vec::new();
+        for view in &self.views {
+            let mut c = view.delegate.controls.borrow_mut();
+            hidden.append(&mut c.hidden);
+            if new_select.is_none() {
+                if let Some(s) = c.select.take() {
+                    new_select = Some((view.pane, s));
+                }
+            }
+            if new_color.is_none() {
+                if let Some(s) = c.color.take() {
+                    new_color = Some((view.pane, s));
+                }
+            }
+            if new_file.is_none() {
+                if let Some(s) = c.file.take() {
+                    new_file = Some((view.pane, s));
+                }
+            }
+            if new_dialog.is_none() {
+                if let Some(s) = c.dialog.take() {
+                    new_dialog = Some((view.pane, s));
+                }
+            }
+            if new_tooltip.is_none() {
+                if let Some(s) = c.tooltip.take() {
+                    new_tooltip = Some((view.pane, s));
+                }
+            }
+        }
+        for id in hidden {
+            let overlay_hit = self
+                .overlay
+                .as_ref()
+                .map(|o| (o.control_id() == id, o.pane()))
+                .filter(|(hit, _)| *hit);
+            if let Some((_, pane)) = overlay_hit {
+                self.overlay = None;
+                log(&format!("overlay hidden pane={} id={id:?}", pane.0));
+                self.ui_dirty = true;
+            }
+            let tt_hit = self.tooltip.as_ref().filter(|t| t.id == id).map(|t| t.pane);
+            if let Some(pane) = tt_hit {
+                self.tooltip = None;
+                log(&format!("tooltip hide pane={}", pane.0));
+                self.ui_dirty = true;
+            }
+        }
+        if let Some((pane, select)) = new_select {
+            self.open_select_overlay(pane, select);
+        }
+        if let Some((pane, picker)) = new_color {
+            self.open_color_overlay(pane, picker);
+        }
+        if let Some((pane, picker)) = new_file {
+            self.open_file_overlay(pane, picker);
+        }
+        if let Some((pane, (id, dialog))) = new_dialog {
+            self.open_dialog_overlay(pane, id, dialog);
+        }
+        if let Some((pane, tooltip)) = new_tooltip {
+            let (ax, ay) = self
+                .cursor
+                .map(|(px, py)| self.canvas_coords(px, py))
+                .unwrap_or((self.canvas_w as f64 / 2.0, self.canvas_h as f64 / 2.0));
+            let widget = widgets::Tooltip::show(&tooltip.text, Rect::new(ax, ay + 18.0, 1.0, 1.0));
+            log(&format!(
+                "tooltip show pane={} text={:?} x={} y={}",
+                pane.0,
+                tooltip.text,
+                ax.round() as i32,
+                (ay + 18.0).round() as i32
+            ));
+            self.tooltip = Some(TooltipState {
+                pane,
+                id: tooltip.id,
+                tooltip: widget,
+            });
+            self.ui_dirty = true;
+        }
+    }
+
+    fn open_select_overlay(&mut self, pane: PaneId, control: SelectElement) {
+        if self.overlay.is_some() {
+            self.dismiss_overlay("replaced");
+        }
+        let options = flatten_select_options(control.options());
+        let selected_ids = control.selected_options();
+        let selected = selected_ids
+            .iter()
+            .find_map(|id| options.iter().position(|o| o.value == id.to_string()))
+            .unwrap_or(0);
+        let pos = control.position();
+        let (ox, oy) = self.pane_origin(pane);
+        let anchor = Rect::new(
+            (ox + pos.min.x) as f64,
+            (oy + pos.min.y) as f64,
+            pos.width() as f64,
+            pos.height() as f64,
+        );
+        let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+        let multi = control.allow_select_multiple();
+        let multi_selected: Vec<usize> = options
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.value
+                    .parse::<usize>()
+                    .map(|id| selected_ids.contains(&id))
+                    .unwrap_or(false)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        log(&format!(
+            "select open pane={} options={} selected={} multiple={} labels={:?}",
+            pane.0,
+            options.len(),
+            selected,
+            multi,
+            labels
+        ));
+        let popup = widgets::SelectPopup::open(anchor, options, selected);
+        self.overlay = Some(Overlay::Select(SelectOverlay {
+            pane,
+            control,
+            popup,
+            multi,
+            multi_selected,
+        }));
+        self.ui_dirty = true;
+    }
+
+    fn open_color_overlay(&mut self, pane: PaneId, control: ServoColorPicker) {
+        if self.overlay.is_some() {
+            self.dismiss_overlay("replaced");
+        }
+        let pos = control.position();
+        let (ox, oy) = self.pane_origin(pane);
+        let anchor = Rect::new(
+            (ox + pos.min.x) as f64,
+            (oy + pos.min.y) as f64,
+            pos.width() as f64,
+            pos.height() as f64,
+        );
+        let initial = control
+            .current_color()
+            .map(hex_from_rgb)
+            .unwrap_or_else(|| "#000000".to_string());
+        let picker = widgets::ColorPicker::open(anchor, &initial);
+        log(&format!(
+            "color picker open pane={} value={} x={} y={}",
+            pane.0,
+            picker.value,
+            anchor.x.round() as i32,
+            anchor.y.round() as i32
+        ));
+        self.overlay = Some(Overlay::Color(ColorOverlay {
+            pane,
+            control,
+            picker,
+            typing: false,
+        }));
+        self.ui_dirty = true;
+    }
+
+    fn open_file_overlay(&mut self, pane: PaneId, control: ServoFilePicker) {
+        if self.overlay.is_some() {
+            self.dismiss_overlay("replaced");
+        }
+        let multiple = control.allow_select_multiple();
+        let directory = control.select_directory();
+        let filters: Vec<String> = control
+            .filter_patterns()
+            .iter()
+            .map(|f| f.0.clone())
+            .collect();
+        let picker = widgets::FilePicker::open(multiple, directory);
+        log(&format!(
+            "file picker open pane={} multiple={} directory={} filters={:?}",
+            pane.0, multiple, directory, filters
+        ));
+        self.overlay = Some(Overlay::File(FileOverlay {
+            pane,
+            control,
+            picker,
+            input: String::new(),
+            multiple,
+            directory,
+        }));
+        self.ui_dirty = true;
+    }
+
+    fn open_dialog_overlay(
+        &mut self,
+        pane: PaneId,
+        id: EmbedderControlId,
+        control: ServoSimpleDialog,
+    ) {
+        if self.overlay.is_some() {
+            self.dismiss_overlay("replaced");
+        }
+        let message = control.message().to_string();
+        let dialog = match &control {
+            ServoSimpleDialog::Alert(_) => widgets::SimpleDialog::alert(&message),
+            ServoSimpleDialog::Confirm(_) => widgets::SimpleDialog::confirm(&message),
+            ServoSimpleDialog::Prompt(prompt) => {
+                widgets::SimpleDialog::prompt(&message, prompt.current_value())
+            }
+        };
+        let kind = match &control {
+            ServoSimpleDialog::Alert(_) => "Alert",
+            ServoSimpleDialog::Confirm(_) => "Confirm",
+            ServoSimpleDialog::Prompt(_) => "Prompt",
+        };
+        log(&format!(
+            "dialog open pane={} kind={} message={:?} input={:?}",
+            pane.0, kind, message, dialog.input
+        ));
+        self.overlay = Some(Overlay::Dialog(DialogOverlay {
+            pane,
+            id,
+            control,
+            dialog,
+        }));
+        self.ui_dirty = true;
+    }
+
+    fn dismiss_overlay(&mut self, why: &str) {
+        let Some(overlay) = self.overlay.take() else {
+            return;
+        };
+        match overlay {
+            Overlay::Select(sel) => {
+                log(&format!("select dismiss pane={} reason={why}", sel.pane.0));
+            }
+            Overlay::Color(mut c) => {
+                c.picker.cancel();
+                log(&format!(
+                    "color picker dismiss pane={} reason={why}",
+                    c.pane.0
+                ));
+                c.control.select(None);
+                c.control.submit();
+            }
+            Overlay::Dialog(d) => {
+                let kind = match &d.control {
+                    ServoSimpleDialog::Alert(_) => "Alert",
+                    ServoSimpleDialog::Confirm(_) => "Confirm",
+                    ServoSimpleDialog::Prompt(_) => "Prompt",
+                };
+                log(&format!(
+                    "dialog dismiss pane={} kind={kind} reason={why}",
+                    d.pane.0
+                ));
+                d.control.dismiss();
+            }
+            Overlay::File(f) => {
+                log(&format!(
+                    "file picker dismiss pane={} reason={why}",
+                    f.pane.0
+                ));
+                f.control.dismiss();
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    fn select_row_rects(&self, sel: &SelectOverlay) -> Vec<(i32, i32, i32, i32)> {
+        let s = self.ui_scale as f32;
+        let row_h = (20.0 * s) as i32;
+        let w = ((200.0 * s).max(sel.popup.anchor.w as f32) as i32)
+            .min(self.canvas_w as i32)
+            .max(40);
+        let total_h = row_h * sel.popup.options.len() as i32;
+        let x = (sel.popup.anchor.x.round() as i32).clamp(0, (self.canvas_w as i32 - w).max(0));
+        let y = ((sel.popup.anchor.y + sel.popup.anchor.h).round() as i32)
+            .clamp(0, (self.canvas_h as i32 - total_h).max(0));
+        (0..sel.popup.options.len())
+            .map(|i| (x, y + row_h * i as i32, w, row_h))
+            .collect()
+    }
+
+    fn color_panel_rect(&self, c: &ColorOverlay) -> (i32, i32, i32, i32) {
+        let s = self.ui_scale as f32;
+        let cell = (22.0 * s) as i32;
+        let pad = (6.0 * s) as i32;
+        let w = pad * 2 + cell * 8;
+        let h = pad * 2 + (18.0 * s) as i32 + cell * 2 + (18.0 * s) as i32 + (22.0 * s) as i32;
+        let x = ((c.picker.anchor.x + c.picker.anchor.w).round() as i32 + 2)
+            .clamp(0, (self.canvas_w as i32 - w).max(0));
+        let y = (c.picker.anchor.y.round() as i32).clamp(0, (self.canvas_h as i32 - h).max(0));
+        (x, y, w, h)
+    }
+
+    fn color_swatch_rects(&self, c: &ColorOverlay) -> Vec<(i32, i32, i32, i32)> {
+        let s = self.ui_scale as f32;
+        let (px, py, _, _) = self.color_panel_rect(c);
+        let cell = (22.0 * s) as i32;
+        let pad = (6.0 * s) as i32;
+        let top = py + pad + (18.0 * s) as i32;
+        (0..COLOR_PALETTE.len())
+            .map(|i| {
+                let col = i % 8;
+                let row = i / 8;
+                (
+                    px + pad + cell * col as i32,
+                    top + cell * row as i32,
+                    cell - 2,
+                    cell - 2,
+                )
+            })
+            .collect()
+    }
+
+    fn color_button_rects(&self, c: &ColorOverlay) -> Vec<(&'static str, (i32, i32, i32, i32))> {
+        let s = self.ui_scale as f32;
+        let (px, py, pw, ph) = self.color_panel_rect(c);
+        let bw = (52.0 * s) as i32;
+        let bh = (18.0 * s) as i32;
+        let y = py + ph - bh - (6.0 * s) as i32;
+        vec![
+            ("Select", (px + pw - bw * 2 - (12.0 * s) as i32, y, bw, bh)),
+            ("Dismiss", (px + pw - bw - (6.0 * s) as i32, y, bw, bh)),
+        ]
+    }
+
+    fn dialog_rect(&self, _d: &DialogOverlay) -> (i32, i32, i32, i32) {
+        let s = self.ui_scale as f32;
+        let w = (380.0 * s) as i32;
+        let h = (110.0 * s) as i32;
+        let x = ((self.canvas_w as i32 - w) / 2).max(0);
+        let y = ((self.canvas_h as i32 - h) / 2).max(0);
+        (x, y, w, h)
+    }
+
+    fn dialog_button_rects(&self, d: &DialogOverlay) -> Vec<(&'static str, (i32, i32, i32, i32))> {
+        let s = self.ui_scale as f32;
+        let (x, y, w, h) = self.dialog_rect(d);
+        let bw = (64.0 * s) as i32;
+        let bh = (22.0 * s) as i32;
+        let by = y + h - bh - (10.0 * s) as i32;
+        match d.dialog.kind {
+            widgets::DialogKind::Alert => {
+                vec![("OK", (x + w - bw - (10.0 * s) as i32, by, bw, bh))]
+            }
+            _ => vec![
+                ("Cancel", (x + w - bw * 2 - (16.0 * s) as i32, by, bw, bh)),
+                ("OK", (x + w - bw - (10.0 * s) as i32, by, bw, bh)),
+            ],
+        }
+    }
+
+    fn file_rect(&self) -> (i32, i32, i32, i32) {
+        let s = self.ui_scale as f32;
+        let w = (420.0 * s) as i32;
+        let h = (96.0 * s) as i32;
+        let x = ((self.canvas_w as i32 - w) / 2).max(0);
+        let y = ((self.canvas_h as i32 - h) / 2).max(0);
+        (x, y, w, h)
+    }
+
+    fn on_overlay_key(&mut self, key: Key) {
+        let Some(overlay) = self.overlay.take() else {
+            return;
+        };
+        self.ui_dirty = true;
+        let mut keep: Option<Overlay> = None;
+        match overlay {
+            Overlay::Select(mut sel) => {
+                let mut submit: Option<(Vec<usize>, String)> = None;
+                let mut dismiss = false;
+                match &key {
+                    Key::Named(NamedKey::ArrowDown) => sel.popup.move_highlight(1),
+                    Key::Named(NamedKey::ArrowUp) => sel.popup.move_highlight(-1),
+                    Key::Named(NamedKey::Space) if sel.multi => {
+                        let i = sel.popup.highlighted;
+                        if sel
+                            .popup
+                            .options
+                            .get(i)
+                            .map(|o| !o.disabled)
+                            .unwrap_or(false)
+                        {
+                            if let Some(pos) = sel.multi_selected.iter().position(|v| *v == i) {
+                                sel.multi_selected.remove(pos);
+                            } else {
+                                sel.multi_selected.push(i);
+                            }
+                            sel.multi_selected.sort_unstable();
+                        }
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        if sel.multi {
+                            let indices = if sel.multi_selected.is_empty() {
+                                vec![sel.popup.highlighted]
+                            } else {
+                                sel.multi_selected.clone()
+                            };
+                            let ids: Vec<usize> = indices
+                                .iter()
+                                .filter_map(|i| sel.popup.options.get(*i))
+                                .filter_map(|o| o.value.parse::<usize>().ok())
+                                .collect();
+                            let labels: Vec<String> = indices
+                                .iter()
+                                .filter_map(|i| sel.popup.options.get(*i))
+                                .map(|o| o.label.clone())
+                                .collect();
+                            submit = Some((
+                                ids,
+                                format!("multiple=true count={} labels={:?}", labels.len(), labels),
+                            ));
+                        } else if let Some(idx) = sel.popup.confirm() {
+                            if let Some(opt) = sel.popup.options.get(idx) {
+                                let id = opt.value.parse::<usize>().unwrap_or(idx);
+                                submit =
+                                    Some((vec![id], format!("index={idx} label={:?}", opt.label)));
+                            }
+                        }
+                    }
+                    Key::Named(NamedKey::Escape) => {
+                        sel.popup.cancel();
+                        dismiss = true;
+                    }
+                    _ => {}
+                }
+                if let Some((ids, detail)) = submit {
+                    log(&format!(
+                        "select submit pane={} ids={:?} {detail}",
+                        sel.pane.0, ids
+                    ));
+                    sel.control.select(ids);
+                    sel.control.submit();
+                } else if dismiss {
+                    log(&format!("select dismiss pane={}", sel.pane.0));
+                } else {
+                    keep = Some(Overlay::Select(sel));
+                }
+            }
+            Overlay::Color(mut c) => {
+                let mut confirm = false;
+                let mut dismiss = false;
+                match &key {
+                    Key::Named(NamedKey::ArrowLeft) => {
+                        let idx = palette_index(&c.picker.value).unwrap_or(0);
+                        let next = (idx + COLOR_PALETTE.len() - 1) % COLOR_PALETTE.len();
+                        let _ = c.picker.set_value(COLOR_PALETTE[next].0);
+                        c.typing = false;
+                    }
+                    Key::Named(NamedKey::ArrowRight) => {
+                        let idx = palette_index(&c.picker.value).unwrap_or(0);
+                        let next = (idx + 1) % COLOR_PALETTE.len();
+                        let _ = c.picker.set_value(COLOR_PALETTE[next].0);
+                        c.typing = false;
+                    }
+                    Key::Named(NamedKey::ArrowUp) => {
+                        let idx = palette_index(&c.picker.value).unwrap_or(0);
+                        let next = (idx + COLOR_PALETTE.len() - 8) % COLOR_PALETTE.len();
+                        let _ = c.picker.set_value(COLOR_PALETTE[next].0);
+                        c.typing = false;
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        let idx = palette_index(&c.picker.value).unwrap_or(0);
+                        let next = (idx + 8) % COLOR_PALETTE.len();
+                        let _ = c.picker.set_value(COLOR_PALETTE[next].0);
+                        c.typing = false;
+                    }
+                    Key::Named(NamedKey::Enter) => confirm = true,
+                    Key::Named(NamedKey::Escape) => dismiss = true,
+                    Key::Named(NamedKey::Backspace) if c.typing => {
+                        let mut v = c.picker.value.clone();
+                        v.pop();
+                        if v.is_empty() || v == "#" {
+                            v = "#".to_string();
+                        }
+                        c.picker.value = v;
+                    }
+                    Key::Character(ch)
+                        if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                    {
+                        let ch = ch.as_str();
+                        if !ch.is_empty() && ch.chars().all(|x| x.is_ascii_hexdigit() || x == '#') {
+                            if !c.typing {
+                                c.picker.value.clear();
+                                c.typing = true;
+                            }
+                            for x in ch.chars() {
+                                if c.picker.value.len() < 7 {
+                                    c.picker.value.push(x);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if confirm {
+                    match rgb_from_hex(&c.picker.value) {
+                        Some(rgb) => {
+                            let hex = hex_from_rgb(rgb);
+                            let _ = c.picker.set_value(&hex);
+                            let _ = c.picker.confirm();
+                            log(&format!(
+                                "color picker submit pane={} value={} rgb=({},{},{})",
+                                c.pane.0, hex, rgb.red, rgb.green, rgb.blue
+                            ));
+                            c.control.select(Some(rgb));
+                            c.control.submit();
+                        }
+                        None => {
+                            log(&format!(
+                                "color picker invalid value={:?} pane={}",
+                                c.picker.value, c.pane.0
+                            ));
+                            keep = Some(Overlay::Color(c));
+                        }
+                    }
+                } else if dismiss {
+                    c.picker.cancel();
+                    log(&format!("color picker dismiss pane={}", c.pane.0));
+                    c.control.select(None);
+                    c.control.submit();
+                } else {
+                    keep = Some(Overlay::Color(c));
+                }
+            }
+            Overlay::Dialog(mut d) => {
+                let kind = match d.dialog.kind {
+                    widgets::DialogKind::Alert => "Alert",
+                    widgets::DialogKind::Confirm => "Confirm",
+                    widgets::DialogKind::Prompt => "Prompt",
+                };
+                match &key {
+                    Key::Named(NamedKey::Enter) => {
+                        let value = d.dialog.input.clone();
+                        let _ = d.dialog.accept();
+                        if let ServoSimpleDialog::Prompt(prompt) = &mut d.control {
+                            prompt.set_current_value(&value);
+                        }
+                        log(&format!(
+                            "dialog confirm pane={} kind={kind} value={:?}",
+                            d.pane.0, value
+                        ));
+                        d.control.confirm();
+                    }
+                    Key::Named(NamedKey::Escape) => {
+                        let _ = d.dialog.dismiss();
+                        log(&format!("dialog dismiss pane={} kind={kind}", d.pane.0));
+                        d.control.dismiss();
+                    }
+                    Key::Character(ch)
+                        if matches!(d.dialog.kind, widgets::DialogKind::Prompt)
+                            && !self.modifiers.control_key()
+                            && !self.modifiers.alt_key() =>
+                    {
+                        for x in ch.as_str().chars() {
+                            d.dialog.type_char(x);
+                        }
+                        keep = Some(Overlay::Dialog(d));
+                    }
+                    Key::Named(NamedKey::Backspace)
+                        if matches!(d.dialog.kind, widgets::DialogKind::Prompt) =>
+                    {
+                        d.dialog.backspace();
+                        keep = Some(Overlay::Dialog(d));
+                    }
+                    _ => {
+                        keep = Some(Overlay::Dialog(d));
+                    }
+                }
+            }
+            Overlay::File(mut f) => match &key {
+                Key::Named(NamedKey::Escape) => {
+                    let _ = f.picker.cancel();
+                    log(&format!("file picker dismiss pane={}", f.pane.0));
+                    f.control.dismiss();
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let raw = f.input.trim().to_string();
+                    let paths: Vec<PathBuf> = raw
+                        .split(';')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .collect();
+                    if paths.is_empty() {
+                        keep = Some(Overlay::File(f));
+                    } else {
+                        let mut names: Vec<String> = Vec::new();
+                        for p in &paths {
+                            let s = p.to_string_lossy().to_string();
+                            f.picker.select(&s);
+                            names.push(s);
+                        }
+                        log(&format!(
+                            "file picker submit pane={} multiple={} directory={} paths={:?}",
+                            f.pane.0, f.multiple, f.directory, names
+                        ));
+                        f.control.select(&paths);
+                        f.control.submit();
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    f.input.pop();
+                    keep = Some(Overlay::File(f));
+                }
+                Key::Character(ch)
+                    if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                {
+                    f.input.push_str(ch.as_str());
+                    keep = Some(Overlay::File(f));
+                }
+                _ => {
+                    keep = Some(Overlay::File(f));
+                }
+            },
+        }
+        self.overlay = keep;
+    }
+
+    fn on_overlay_click(&mut self, button: WinitMouseButton) {
+        let Some(pos) = self.cursor else {
+            return;
+        };
+        let (cx, cy) = self.canvas_coords(pos.0, pos.1);
+        let hit = |r: (i32, i32, i32, i32)| -> bool {
+            cx >= r.0 as f64
+                && cx < (r.0 + r.2) as f64
+                && cy >= r.1 as f64
+                && cy < (r.1 + r.3) as f64
+        };
+        let Some(overlay) = self.overlay.take() else {
+            return;
+        };
+        self.ui_dirty = true;
+        let mut keep: Option<Overlay> = None;
+        match overlay {
+            Overlay::Select(mut sel) => {
+                if button == WinitMouseButton::Left {
+                    let rows = self.select_row_rects(&sel);
+                    let clicked = rows.iter().position(|&r| hit(r));
+                    match clicked {
+                        Some(i) => {
+                            if sel
+                                .popup
+                                .options
+                                .get(i)
+                                .map(|o| !o.disabled)
+                                .unwrap_or(false)
+                            {
+                                if sel.multi {
+                                    if let Some(pos) =
+                                        sel.multi_selected.iter().position(|v| *v == i)
+                                    {
+                                        sel.multi_selected.remove(pos);
+                                    } else {
+                                        sel.multi_selected.push(i);
+                                        sel.multi_selected.sort_unstable();
+                                    }
+                                    keep = Some(Overlay::Select(sel));
+                                } else {
+                                    sel.popup.highlighted = i;
+                                    let _ = sel.popup.confirm();
+                                    if let Some(opt) = sel.popup.options.get(i) {
+                                        let id = opt.value.parse::<usize>().unwrap_or(i);
+                                        log(&format!(
+                                            "select submit pane={} ids=[{}] index={i} label={:?}",
+                                            sel.pane.0, id, opt.label
+                                        ));
+                                        sel.control.select(vec![id]);
+                                        sel.control.submit();
+                                    }
+                                }
+                            } else {
+                                keep = Some(Overlay::Select(sel));
+                            }
+                        }
+                        None => {
+                            sel.popup.cancel();
+                            log(&format!("select dismiss pane={}", sel.pane.0));
+                        }
+                    }
+                } else {
+                    sel.popup.cancel();
+                    log(&format!("select dismiss pane={}", sel.pane.0));
+                }
+            }
+            Overlay::Color(mut c) => {
+                if button == WinitMouseButton::Left {
+                    let swatches = self.color_swatch_rects(&c);
+                    if let Some(i) = swatches.iter().position(|&r| hit(r)) {
+                        let _ = c.picker.set_value(COLOR_PALETTE[i].0);
+                        c.typing = false;
+                        keep = Some(Overlay::Color(c));
+                    } else {
+                        let buttons = self.color_button_rects(&c);
+                        let clicked = buttons.iter().find(|(_, r)| hit(*r)).map(|(name, _)| *name);
+                        match clicked {
+                            Some("Select") => {
+                                if let Some(rgb) = rgb_from_hex(&c.picker.value) {
+                                    let hex = hex_from_rgb(rgb);
+                                    let _ = c.picker.set_value(&hex);
+                                    let _ = c.picker.confirm();
+                                    log(&format!(
+                                        "color picker submit pane={} value={} rgb=({},{},{})",
+                                        c.pane.0, hex, rgb.red, rgb.green, rgb.blue
+                                    ));
+                                    c.control.select(Some(rgb));
+                                    c.control.submit();
+                                } else {
+                                    keep = Some(Overlay::Color(c));
+                                }
+                            }
+                            Some("Dismiss") => {
+                                c.picker.cancel();
+                                log(&format!("color picker dismiss pane={}", c.pane.0));
+                                c.control.select(None);
+                                c.control.submit();
+                            }
+                            _ => keep = Some(Overlay::Color(c)),
+                        }
+                    }
+                } else {
+                    keep = Some(Overlay::Color(c));
+                }
+            }
+            Overlay::Dialog(mut d) => {
+                if button == WinitMouseButton::Left {
+                    let buttons = self.dialog_button_rects(&d);
+                    let clicked = buttons.iter().find(|(_, r)| hit(*r)).map(|(name, _)| *name);
+                    let kind = match d.dialog.kind {
+                        widgets::DialogKind::Alert => "Alert",
+                        widgets::DialogKind::Confirm => "Confirm",
+                        widgets::DialogKind::Prompt => "Prompt",
+                    };
+                    match clicked {
+                        Some("OK") => {
+                            let value = d.dialog.input.clone();
+                            let _ = d.dialog.accept();
+                            if let ServoSimpleDialog::Prompt(prompt) = &mut d.control {
+                                prompt.set_current_value(&value);
+                            }
+                            log(&format!(
+                                "dialog confirm pane={} kind={kind} value={:?}",
+                                d.pane.0, value
+                            ));
+                            d.control.confirm();
+                        }
+                        Some("Cancel") => {
+                            let _ = d.dialog.dismiss();
+                            log(&format!("dialog dismiss pane={} kind={kind}", d.pane.0));
+                            d.control.dismiss();
+                        }
+                        _ => keep = Some(Overlay::Dialog(d)),
+                    }
+                } else {
+                    keep = Some(Overlay::Dialog(d));
+                }
+            }
+            Overlay::File(f) => {
+                keep = Some(Overlay::File(f));
+            }
+        }
+        self.overlay = keep;
+    }
+
     fn sync_controls(&mut self, focused: PaneId) {
         let mut found = None;
         for view in &self.views {
@@ -2881,6 +4885,7 @@ impl App {
             });
             self.ui_dirty = true;
         }
+        self.poll_controls(focused);
         let s = self.ui_scale as f32;
         let desired = match &self.mode {
             InputMode::Normal => {
@@ -3045,6 +5050,180 @@ impl App {
                 self.mode = InputMode::Palette;
                 self.refresh_title();
             }
+            InputMode::History(mut q) => {
+                let matches = filter_history(&self.history, &q);
+                match &key {
+                    Key::Named(NamedKey::Escape) => {
+                        self.mode = InputMode::Normal;
+                        log("history cancel");
+                        self.refresh_title();
+                        return;
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        let target = matches
+                            .get(self.panel_selected)
+                            .and_then(|i| self.history.get(*i))
+                            .map(|e| e.url.clone());
+                        self.mode = InputMode::Normal;
+                        self.refresh_title();
+                        match target {
+                            Some(url) => {
+                                log(&format!("history select url={url}"));
+                                self.next_edge_type = Some("REOPEN_FROM_GRAPH".to_string());
+                                self.navigate(&url);
+                            }
+                            None => log("history select none"),
+                        }
+                        return;
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        if !matches.is_empty() {
+                            self.panel_selected = (self.panel_selected + 1) % matches.len();
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowUp) => {
+                        if !matches.is_empty() {
+                            self.panel_selected =
+                                (self.panel_selected + matches.len() - 1) % matches.len();
+                        }
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        q.pop();
+                        self.panel_selected = 0;
+                    }
+                    Key::Character(c)
+                        if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                    {
+                        q.push_str(c.as_str());
+                        self.panel_selected = 0;
+                    }
+                    _ => {}
+                }
+                self.mode = InputMode::History(q);
+                self.refresh_title();
+            }
+            InputMode::Bookmarks(mut q) => {
+                let matches = filter_bookmarks(&self.bookmarks, &q);
+                match &key {
+                    Key::Named(NamedKey::Escape) => {
+                        self.mode = InputMode::Normal;
+                        log("bookmarks cancel");
+                        self.refresh_title();
+                        return;
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        let target = matches
+                            .get(self.panel_selected)
+                            .and_then(|i| self.bookmarks.get(*i))
+                            .map(|e| e.url.clone());
+                        self.mode = InputMode::Normal;
+                        self.refresh_title();
+                        match target {
+                            Some(url) => {
+                                log(&format!("bookmark select url={url}"));
+                                self.next_edge_type = Some("REOPEN_FROM_GRAPH".to_string());
+                                self.navigate(&url);
+                            }
+                            None => log("bookmark select none"),
+                        }
+                        return;
+                    }
+                    Key::Named(NamedKey::Delete) => {
+                        if let Some(idx) = matches.get(self.panel_selected).copied() {
+                            if idx < self.bookmarks.len() {
+                                let b = self.bookmarks.remove(idx);
+                                log(&format!(
+                                    "bookmark remove url={} count={}",
+                                    b.url,
+                                    self.bookmarks.len()
+                                ));
+                                self.panel_selected = 0;
+                            }
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        if !matches.is_empty() {
+                            self.panel_selected = (self.panel_selected + 1) % matches.len();
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowUp) => {
+                        if !matches.is_empty() {
+                            self.panel_selected =
+                                (self.panel_selected + matches.len() - 1) % matches.len();
+                        }
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        q.pop();
+                        self.panel_selected = 0;
+                    }
+                    Key::Character(c)
+                        if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                    {
+                        q.push_str(c.as_str());
+                        self.panel_selected = 0;
+                    }
+                    _ => {}
+                }
+                self.mode = InputMode::Bookmarks(q);
+                self.refresh_title();
+            }
+            InputMode::Graph(mut q) => {
+                match &key {
+                    Key::Named(NamedKey::Escape) => {
+                        self.mode = InputMode::Normal;
+                        log("graph cancel");
+                        self.refresh_title();
+                        return;
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        let fresh = self.graph_query_last.as_deref() != Some(q.as_str());
+                        if fresh || self.graph_hits.is_empty() {
+                            self.mode = InputMode::Graph(q);
+                            self.refresh_title();
+                            let query = self.mode_query_graph();
+                            self.run_graph_search(&query);
+                            return;
+                        }
+                        let target = self
+                            .graph_hits
+                            .get(self.graph_selected)
+                            .map(|h| h.url.clone());
+                        self.mode = InputMode::Normal;
+                        self.refresh_title();
+                        match target {
+                            Some(url) => {
+                                log(&format!("graph select url={url}"));
+                                self.next_edge_type = Some("REOPEN_FROM_GRAPH".to_string());
+                                self.navigate(&url);
+                            }
+                            None => log("graph select none"),
+                        }
+                        return;
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        if !self.graph_hits.is_empty() {
+                            self.graph_selected = (self.graph_selected + 1) % self.graph_hits.len();
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowUp) => {
+                        if !self.graph_hits.is_empty() {
+                            self.graph_selected = (self.graph_selected + self.graph_hits.len() - 1)
+                                % self.graph_hits.len();
+                        }
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        q.pop();
+                    }
+                    Key::Character(c)
+                        if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                    {
+                        q.push_str(c.as_str());
+                    }
+                    _ => {}
+                }
+                self.mode = InputMode::Graph(q);
+                self.refresh_title();
+            }
             InputMode::Normal => {}
         }
     }
@@ -3129,6 +5308,9 @@ impl App {
             InputMode::Address(_) => (255, 140, 26),
             InputMode::Find(_) => (26, 179, 204),
             InputMode::Palette => (153, 77, 230),
+            InputMode::History(_) => (46, 125, 50),
+            InputMode::Bookmarks(_) => (180, 120, 40),
+            InputMode::Graph(_) => (92, 92, 210),
         };
         fill_rect(
             buf,
@@ -3161,6 +5343,15 @@ impl App {
                 "PALETTE: {}{pre}  (Up/Down  Enter run  Esc cancel)",
                 self.session.palette.query()
             ),
+            InputMode::History(q) => {
+                format!("HIST: {q}{pre}_  (Up/Down  Enter open  Esc close)")
+            }
+            InputMode::Bookmarks(q) => {
+                format!("BOOK: {q}{pre}_  (Up/Down  Enter open  Del remove  Esc close)")
+            }
+            InputMode::Graph(q) => {
+                format!("GRAPH: {q}{pre}_  (Enter search/open  Up/Down  Esc close)")
+            }
         };
         fonts.draw_text(
             buf,
@@ -3173,11 +5364,13 @@ impl App {
             (255, 255, 255, 255),
         );
         let hud = format!(
-            "panes={} views={} frames={} focused={}",
+            "panes={} views={} frames={} focused={} tab={}/{}",
             self.session.panes.len(),
             self.views.len(),
             self.frames,
-            self.focused_pane().0
+            self.focused_pane().0,
+            self.active_tab + 1,
+            self.tabs.len().max(1)
         );
         let hud_w = hud.chars().count() as f32 * 6.2 * s;
         fonts.draw_text(
@@ -3268,6 +5461,146 @@ impl App {
                 y += row_h + 1;
             }
         }
+        if let InputMode::History(q) = &self.mode {
+            let matches = filter_history(&self.history, q);
+            let row_h = (18.0 * s) as i32;
+            let mut y = (20.0 * s) as i32;
+            for (row, idx) in matches.iter().enumerate() {
+                let Some(e) = self.history.get(*idx) else {
+                    continue;
+                };
+                let is_sel = row == self.panel_selected;
+                fill_rect(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    0,
+                    y,
+                    self.canvas_w as i32,
+                    row_h,
+                    if is_sel {
+                        (60, 70, 110, 235)
+                    } else {
+                        (24, 26, 34, 225)
+                    },
+                );
+                let title = if e.title.is_empty() {
+                    "(untitled)"
+                } else {
+                    e.title.as_str()
+                };
+                let line = format!("{}{}  {}", if is_sel { "> " } else { "  " }, title, e.url);
+                fonts.draw_text(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    6.0 * s,
+                    y as f32 + 2.0 * s,
+                    &line,
+                    12.0 * s,
+                    if is_sel {
+                        (255, 230, 160, 255)
+                    } else {
+                        (220, 225, 235, 255)
+                    },
+                );
+                y += row_h + 1;
+            }
+        }
+        if let InputMode::Bookmarks(q) = &self.mode {
+            let matches = filter_bookmarks(&self.bookmarks, q);
+            let row_h = (18.0 * s) as i32;
+            let mut y = (20.0 * s) as i32;
+            for (row, idx) in matches.iter().enumerate() {
+                let Some(e) = self.bookmarks.get(*idx) else {
+                    continue;
+                };
+                let is_sel = row == self.panel_selected;
+                fill_rect(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    0,
+                    y,
+                    self.canvas_w as i32,
+                    row_h,
+                    if is_sel {
+                        (60, 70, 110, 235)
+                    } else {
+                        (24, 26, 34, 225)
+                    },
+                );
+                let title = if e.title.is_empty() {
+                    "(untitled)"
+                } else {
+                    e.title.as_str()
+                };
+                let line = format!("{}{}  {}", if is_sel { "> " } else { "  " }, title, e.url);
+                fonts.draw_text(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    6.0 * s,
+                    y as f32 + 2.0 * s,
+                    &line,
+                    12.0 * s,
+                    if is_sel {
+                        (255, 230, 160, 255)
+                    } else {
+                        (220, 225, 235, 255)
+                    },
+                );
+                y += row_h + 1;
+            }
+        }
+        if let InputMode::Graph(_) = &self.mode {
+            let row_h = (18.0 * s) as i32;
+            let mut y = (20.0 * s) as i32;
+            for (row, hit) in self.graph_hits.iter().enumerate() {
+                let is_sel = row == self.graph_selected;
+                fill_rect(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    0,
+                    y,
+                    self.canvas_w as i32,
+                    row_h,
+                    if is_sel {
+                        (60, 70, 110, 235)
+                    } else {
+                        (24, 26, 34, 225)
+                    },
+                );
+                let title = if hit.title.is_empty() {
+                    "(untitled)"
+                } else {
+                    hit.title.as_str()
+                };
+                let line = format!(
+                    "{}{}  {}  {}",
+                    if is_sel { "> " } else { "  " },
+                    hit.node_id,
+                    title,
+                    hit.url
+                );
+                fonts.draw_text(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    6.0 * s,
+                    y as f32 + 2.0 * s,
+                    &line,
+                    12.0 * s,
+                    if is_sel {
+                        (255, 230, 160, 255)
+                    } else {
+                        (220, 225, 235, 255)
+                    },
+                );
+                y += row_h + 1;
+            }
+        }
         let menu_rects = self.context_menu_rects();
         if let Some(menu) = &self.context_menu {
             if let Some(&(x, y, w, h)) = menu_rects.first() {
@@ -3319,6 +5652,382 @@ impl App {
                     &line,
                     12.0 * s,
                     color,
+                );
+            }
+        }
+        if let Some(overlay) = &self.overlay {
+            match overlay {
+                Overlay::Select(sel) => {
+                    let rows = self.select_row_rects(sel);
+                    if let Some(&(x, y, w, h)) = rows.first() {
+                        let total_h = h * rows.len() as i32;
+                        fill_rect(
+                            buf,
+                            ui_w,
+                            ui_h,
+                            x - 1,
+                            y - 1,
+                            w + 2,
+                            total_h + 2,
+                            (80, 90, 120, 240),
+                        );
+                    }
+                    for (i, opt) in sel.popup.options.iter().enumerate() {
+                        let Some(&(x, y, w, h)) = rows.get(i) else {
+                            continue;
+                        };
+                        let highlighted = i == sel.popup.highlighted;
+                        let checked = if sel.multi {
+                            sel.multi_selected.contains(&i)
+                        } else {
+                            i == sel.popup.selected
+                        };
+                        fill_rect(
+                            buf,
+                            ui_w,
+                            ui_h,
+                            x,
+                            y,
+                            w,
+                            h,
+                            if highlighted {
+                                (60, 70, 110, 245)
+                            } else {
+                                (24, 26, 34, 235)
+                            },
+                        );
+                        let line = format!(
+                            "{} {} {}",
+                            if checked { "[x]" } else { "   " },
+                            if highlighted { ">" } else { " " },
+                            opt.label
+                        );
+                        let color = if opt.disabled {
+                            (120, 125, 135, 255)
+                        } else if highlighted {
+                            (255, 230, 160, 255)
+                        } else {
+                            (230, 235, 245, 255)
+                        };
+                        fonts.draw_text(
+                            buf,
+                            ui_w,
+                            ui_h,
+                            x as f32 + 4.0 * s,
+                            y as f32 + 2.0 * s,
+                            &line,
+                            12.0 * s,
+                            color,
+                        );
+                    }
+                }
+                Overlay::Color(c) => {
+                    let (px, py, pw, ph) = self.color_panel_rect(c);
+                    fill_rect(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        px - 1,
+                        py - 1,
+                        pw + 2,
+                        ph + 2,
+                        (80, 90, 120, 240),
+                    );
+                    fill_rect(buf, ui_w, ui_h, px, py, pw, ph, (24, 26, 34, 240));
+                    fonts.draw_text(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        px as f32 + 6.0 * s,
+                        py as f32 + 4.0 * s,
+                        &format!("COLOR {}", c.picker.value),
+                        12.0 * s,
+                        (230, 235, 245, 255),
+                    );
+                    let swatches = self.color_swatch_rects(c);
+                    for (i, (hex, rgb)) in COLOR_PALETTE.iter().enumerate() {
+                        let Some(&(sx, sy, sw, sh)) = swatches.get(i) else {
+                            continue;
+                        };
+                        fill_rect(buf, ui_w, ui_h, sx, sy, sw, sh, (rgb.0, rgb.1, rgb.2, 255));
+                        if c.picker.value.eq_ignore_ascii_case(hex) {
+                            fill_rect(
+                                buf,
+                                ui_w,
+                                ui_h,
+                                sx - 1,
+                                sy - 1,
+                                sw + 2,
+                                2,
+                                (255, 230, 160, 255),
+                            );
+                            fill_rect(
+                                buf,
+                                ui_w,
+                                ui_h,
+                                sx - 1,
+                                sy + sh - 1,
+                                sw + 2,
+                                2,
+                                (255, 230, 160, 255),
+                            );
+                            fill_rect(
+                                buf,
+                                ui_w,
+                                ui_h,
+                                sx - 1,
+                                sy - 1,
+                                2,
+                                sh + 2,
+                                (255, 230, 160, 255),
+                            );
+                            fill_rect(
+                                buf,
+                                ui_w,
+                                ui_h,
+                                sx + sw - 1,
+                                sy - 1,
+                                2,
+                                sh + 2,
+                                (255, 230, 160, 255),
+                            );
+                        }
+                    }
+                    for (name, (bx, by, bw, bh)) in self.color_button_rects(c) {
+                        fill_rect(buf, ui_w, ui_h, bx, by, bw, bh, (60, 70, 110, 245));
+                        fonts.draw_text(
+                            buf,
+                            ui_w,
+                            ui_h,
+                            bx as f32 + 6.0 * s,
+                            by as f32 + 3.0 * s,
+                            name,
+                            12.0 * s,
+                            (230, 235, 245, 255),
+                        );
+                    }
+                }
+                Overlay::Dialog(d) => {
+                    let (x, y, w, h) = self.dialog_rect(d);
+                    fill_rect(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        0,
+                        0,
+                        self.canvas_w as i32,
+                        self.canvas_h as i32,
+                        (0, 0, 0, 90),
+                    );
+                    fill_rect(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        x - 1,
+                        y - 1,
+                        w + 2,
+                        h + 2,
+                        (80, 90, 120, 240),
+                    );
+                    fill_rect(buf, ui_w, ui_h, x, y, w, h, (24, 26, 34, 250));
+                    let kind = match d.dialog.kind {
+                        widgets::DialogKind::Alert => "ALERT",
+                        widgets::DialogKind::Confirm => "CONFIRM",
+                        widgets::DialogKind::Prompt => "PROMPT",
+                    };
+                    fonts.draw_text(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        x as f32 + 10.0 * s,
+                        y as f32 + 8.0 * s,
+                        &format!("[{kind}]"),
+                        13.0 * s,
+                        (255, 230, 160, 255),
+                    );
+                    let msg: String = d.dialog.message.chars().take(60).collect();
+                    fonts.draw_text(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        x as f32 + 10.0 * s,
+                        y as f32 + 28.0 * s,
+                        &msg,
+                        12.0 * s,
+                        (230, 235, 245, 255),
+                    );
+                    if matches!(d.dialog.kind, widgets::DialogKind::Prompt) {
+                        fill_rect(
+                            buf,
+                            ui_w,
+                            ui_h,
+                            x + (10.0 * s) as i32,
+                            y + (48.0 * s) as i32,
+                            w - (20.0 * s) as i32,
+                            (22.0 * s) as i32,
+                            (44, 48, 62, 255),
+                        );
+                        fonts.draw_text(
+                            buf,
+                            ui_w,
+                            ui_h,
+                            x as f32 + 14.0 * s,
+                            y as f32 + 52.0 * s,
+                            &format!("{}_", d.dialog.input),
+                            12.0 * s,
+                            (255, 255, 255, 255),
+                        );
+                    }
+                    for (name, (bx, by, bw, bh)) in self.dialog_button_rects(d) {
+                        fill_rect(buf, ui_w, ui_h, bx, by, bw, bh, (60, 70, 110, 245));
+                        fonts.draw_text(
+                            buf,
+                            ui_w,
+                            ui_h,
+                            bx as f32 + 8.0 * s,
+                            by as f32 + 4.0 * s,
+                            name,
+                            12.0 * s,
+                            (230, 235, 245, 255),
+                        );
+                    }
+                }
+                Overlay::File(f) => {
+                    let (x, y, w, h) = self.file_rect();
+                    fill_rect(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        0,
+                        0,
+                        self.canvas_w as i32,
+                        self.canvas_h as i32,
+                        (0, 0, 0, 90),
+                    );
+                    fill_rect(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        x - 1,
+                        y - 1,
+                        w + 2,
+                        h + 2,
+                        (80, 90, 120, 240),
+                    );
+                    fill_rect(buf, ui_w, ui_h, x, y, w, h, (24, 26, 34, 250));
+                    let title = format!("[FILE] multiple={} directory={}", f.multiple, f.directory);
+                    fonts.draw_text(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        x as f32 + 10.0 * s,
+                        y as f32 + 8.0 * s,
+                        &title,
+                        13.0 * s,
+                        (255, 230, 160, 255),
+                    );
+                    fill_rect(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        x + (10.0 * s) as i32,
+                        y + (32.0 * s) as i32,
+                        w - (20.0 * s) as i32,
+                        (24.0 * s) as i32,
+                        (44, 48, 62, 255),
+                    );
+                    fonts.draw_text(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        x as f32 + 14.0 * s,
+                        y as f32 + 36.0 * s,
+                        &format!("{}_", f.input),
+                        12.0 * s,
+                        (255, 255, 255, 255),
+                    );
+                    fonts.draw_text(
+                        buf,
+                        ui_w,
+                        ui_h,
+                        x as f32 + 10.0 * s,
+                        y as f32 + 64.0 * s,
+                        "(Enter choose  Esc cancel  ; separates paths)",
+                        11.0 * s,
+                        (200, 205, 215, 255),
+                    );
+                }
+            }
+        }
+        if let Some(tt) = &self.tooltip {
+            if tt.tooltip.visible && !tt.tooltip.text.is_empty() {
+                let text: String = tt.tooltip.text.chars().take(80).collect();
+                let tw = (text.chars().count() as f32 * 7.0 * s + 12.0 * s) as i32;
+                let th = (20.0 * s) as i32;
+                let mut tx = tt.tooltip.anchor.x.round() as i32;
+                let mut ty = tt.tooltip.anchor.y.round() as i32;
+                if tx + tw > self.canvas_w as i32 {
+                    tx = (self.canvas_w as i32 - tw).max(0);
+                }
+                if ty + th > self.canvas_h as i32 {
+                    ty = (self.canvas_h as i32 - th).max(0);
+                }
+                fill_rect(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    tx - 1,
+                    ty - 1,
+                    tw + 2,
+                    th + 2,
+                    (80, 90, 120, 240),
+                );
+                fill_rect(buf, ui_w, ui_h, tx, ty, tw, th, (250, 250, 210, 245));
+                fonts.draw_text(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    tx as f32 + 6.0 * s,
+                    ty as f32 + 2.0 * s,
+                    &text,
+                    12.0 * s,
+                    (30, 30, 40, 255),
+                );
+            }
+        }
+        if !self.ime_preedit.is_empty() {
+            if let Some((ax, ay, _aw, ah)) = self.ime_area_last {
+                let text = format!("[{}]", self.ime_preedit);
+                let tw = (text.chars().count() as f32 * 7.2 * s + 12.0 * s) as i32;
+                let th = (20.0 * s) as i32;
+                let mut px = ax;
+                let mut py = ay + ah + 2;
+                if px + tw > self.canvas_w as i32 {
+                    px = (self.canvas_w as i32 - tw).max(0);
+                }
+                if py + th > self.canvas_h as i32 {
+                    py = (ay - th - 2).max(0);
+                }
+                fill_rect(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    px - 1,
+                    py - 1,
+                    tw + 2,
+                    th + 2,
+                    (80, 90, 120, 240),
+                );
+                fill_rect(buf, ui_w, ui_h, px, py, tw, th, (24, 26, 34, 240));
+                fonts.draw_text(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    px as f32 + 6.0 * s,
+                    py as f32 + 2.0 * s,
+                    &text,
+                    13.0 * s,
+                    (255, 235, 160, 255),
                 );
             }
         }
@@ -3499,37 +6208,48 @@ impl App {
             }
         }
         self.sync_controls(focused);
-        if let Some(url) = self
+        self.sync_ime_allowed();
+        let focused_url = self
             .views
             .iter()
             .find(|v| v.pane == focused)
             .and_then(|v| v.webview.url())
-        {
-            let s = url.to_string();
-            if !s.is_empty() && s != self.current_url {
-                self.current_url = s.clone();
-                if let Some(ps) = self.session.panes.iter_mut().find(|p| p.pane == focused) {
-                    ps.url = s.clone();
-                }
-                log(&format!("page url={s}"));
+            .map(|u| u.to_string())
+            .unwrap_or_default();
+        if let Some((pane, target, until)) = self.pending_nav.clone() {
+            if pane != focused || focused_url == target || Instant::now() >= until {
+                self.pending_nav = None;
             }
         }
-        if matches!(self.mode, InputMode::Normal) {
-            let page_title = self
-                .views
-                .iter()
-                .find(|v| v.pane == focused)
-                .and_then(|v| v.webview.page_title());
-            if let Some(page_title) = page_title {
-                if !page_title.is_empty() {
-                    if page_title != self.last_page_title {
-                        self.last_page_title = page_title.clone();
-                        log(&format!("page title={page_title:?}"));
+        if self.pending_nav.is_none() {
+            if !focused_url.is_empty() {
+                if focused_url != self.current_url {
+                    self.current_url = focused_url.clone();
+                    if let Some(ps) = self.session.panes.iter_mut().find(|p| p.pane == focused) {
+                        ps.url = focused_url.clone();
                     }
-                    let expected = format!("{page_title} — shell-launch");
-                    if let Some(w) = &self.window {
-                        if w.title() != expected {
-                            w.set_title(&expected);
+                    log(&format!("page url={focused_url}"));
+                }
+                self.record_visit(&focused_url);
+            }
+            if matches!(self.mode, InputMode::Normal) {
+                let page_title = self
+                    .views
+                    .iter()
+                    .find(|v| v.pane == focused)
+                    .and_then(|v| v.webview.page_title());
+                if let Some(page_title) = page_title {
+                    if !page_title.is_empty() {
+                        if page_title != self.last_page_title {
+                            self.last_page_title = page_title.clone();
+                            log(&format!("page title={page_title:?}"));
+                        }
+                        self.update_titles(&page_title);
+                        let expected = format!("{page_title} — shell-launch");
+                        if let Some(w) = &self.window {
+                            if w.title() != expected {
+                                w.set_title(&expected);
+                            }
                         }
                     }
                 }
@@ -3553,6 +6273,7 @@ impl App {
         if composited {
             self.readback_composite();
         }
+        self.flush_spool_visit(&servo, focused);
         self.servo = Some(servo);
         composited
     }
@@ -3567,6 +6288,9 @@ impl App {
             self.mcp_summary = Some(summary);
         }
         self.save_workspace();
+        self.save_history();
+        self.save_bookmarks();
+        self.run_graph_ingest();
         let (pixels, non_blank, red) = self.last_readback.unwrap_or((0, 0, 0));
         let title = self
             .focused_view()
@@ -3817,6 +6541,128 @@ mod tests {
             ime_composition("nih", ""),
             Some((CompositionState::End, String::new()))
         );
+    }
+
+    #[test]
+    fn select_options_flatten_and_color_hex() {
+        let options = vec![
+            SelectElementOptionOrOptgroup::Option(servo::SelectElementOption {
+                id: 0,
+                label: "Alpha".into(),
+                is_disabled: false,
+            }),
+            SelectElementOptionOrOptgroup::Optgroup {
+                label: "Group".into(),
+                options: vec![
+                    servo::SelectElementOption {
+                        id: 1,
+                        label: "Beta".into(),
+                        is_disabled: false,
+                    },
+                    servo::SelectElementOption {
+                        id: 2,
+                        label: "Gamma".into(),
+                        is_disabled: true,
+                    },
+                ],
+            },
+        ];
+        let flat = flatten_select_options(&options);
+        assert_eq!(flat.len(), 3);
+        assert_eq!(flat[0].value, "0");
+        assert_eq!(flat[1].label, "Beta");
+        assert_eq!(flat[2].value, "2");
+        assert!(flat[2].disabled);
+        let rgb = rgb_from_hex("#12ab34").unwrap();
+        assert_eq!((rgb.red, rgb.green, rgb.blue), (0x12, 0xab, 0x34));
+        assert_eq!(hex_from_rgb(rgb), "#12ab34");
+        assert!(rgb_from_hex("#xyz").is_none());
+        assert!(rgb_from_hex("12ab3").is_none());
+        assert_eq!(palette_index("#ff0000"), Some(2));
+        assert_eq!(palette_index("#FFFFFF"), Some(1));
+        assert_eq!(palette_index("#123456"), None);
+    }
+
+    #[test]
+    fn spool_writer_envelope_and_crc() {
+        let dir =
+            std::env::temp_dir().join(format!("shell-launch-spool-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_str = dir.to_string_lossy().to_string();
+        let mut w = SpoolWriter::open(&dir_str, "test-stream").unwrap();
+        let body = json!({
+            "node_id": w.next_node_id(),
+            "url": "https://example.com/",
+            "title": "Example",
+            "text": "hello",
+            "actor": "human",
+            "lease_epoch": 1,
+        });
+        let (epoch, seq) = w.write_visit(body).unwrap();
+        assert_eq!((epoch, seq), (1, 1));
+        drop(w);
+        let seg = dir.join("test-stream").join("0000000001.jsonl");
+        let text = std::fs::read_to_string(&seg).unwrap();
+        let env: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(env["stream_id"], "test-stream");
+        assert_eq!(env["kind"], "visit");
+        assert_eq!(env["producer_epoch"], 1);
+        assert_eq!(env["event_seq"], 1);
+        let body = &env["body"];
+        let want = format!("{:08x}", crc32fast::hash(&canonical_json(body)));
+        assert_eq!(env["crc32"], want);
+        assert_eq!(
+            canonical_json(&json!({ "b": 1, "a": { "z": 1, "y": 2 } })),
+            b"{\"a\":{\"y\":2,\"z\":1},\"b\":1}".to_vec()
+        );
+        assert_eq!(body["node_id"], "n-0001-000001");
+        let mut w2 = SpoolWriter::open(&dir_str, "test-stream").unwrap();
+        assert_eq!(w2.epoch, 2);
+        let (epoch2, seq2) = w2
+            .write_visit(json!({ "url": "https://example.com/2" }))
+            .unwrap();
+        assert_eq!((epoch2, seq2), (2, 2));
+        assert!(dir.join("test-stream").join("0000000002.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn history_and_bookmark_filtering() {
+        let history = vec![
+            HistoryEntry {
+                url: "https://a.example/one".into(),
+                title: "Alpha".into(),
+            },
+            HistoryEntry {
+                url: "https://b.example/two".into(),
+                title: "Beta".into(),
+            },
+            HistoryEntry {
+                url: "http://127.0.0.1:8796/red.html".into(),
+                title: "Red Pane".into(),
+            },
+        ];
+        assert_eq!(filter_history(&history, ""), vec![2, 1, 0]);
+        assert_eq!(filter_history(&history, "beta"), vec![1]);
+        assert_eq!(filter_history(&history, "RED.HTML"), vec![2]);
+        assert!(filter_history(&history, "zzz").is_empty());
+        let bookmarks = vec![
+            Bookmark {
+                url: "https://a.example/one".into(),
+                title: "Alpha".into(),
+            },
+            Bookmark {
+                url: "https://b.example/two".into(),
+                title: "Beta".into(),
+            },
+        ];
+        assert_eq!(filter_bookmarks(&bookmarks, ""), vec![0, 1]);
+        assert_eq!(filter_bookmarks(&bookmarks, "two"), vec![1]);
+        assert!(filter_bookmarks(&bookmarks, "nope").is_empty());
     }
 
     #[test]

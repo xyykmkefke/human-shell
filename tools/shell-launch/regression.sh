@@ -5,6 +5,9 @@
 #   - 页内查找（3 处命中，DOM `<mark>` 高亮 + scrollIntoView，Enter 下一个命中）
 #   - 命令面板 / 平铺键位 / 每窗格独立 WebView 多窗格合成（红/蓝两页分屏）/ 工作区持久化 / 可选 Handoff Dock 自绘。
 #   - 窗口缩放 1000x700 重排重绘、历史后退/前进/重载、交互模式事件驱动循环 + Ctrl+Q 退出。
+#   - embedder controls：<select> 下拉 / <input type=color> / <input type=file> / alert·confirm·prompt / img alt tooltip。
+#   - 历史面板（Ctrl+H）/ 书签（Ctrl+D、Ctrl+B）/ 标签页（Ctrl+T、Ctrl+Tab、Ctrl+Shift+Tab、Ctrl+W）。
+#   - 可选（SHELL_LAUNCH_BG_CLI 指向 bg-cli 时）：导航写入 Spool → bg-cli ingest → Ctrl+G 图谱搜索并打开命中。
 #
 # 用法：
 #   ./regression.sh
@@ -42,6 +45,18 @@ cat > "$PAGE_DIR/index.html" <<'HTML'
 <input id="q" oninput="document.title='Typed:'+this.value">
 <div id="sel">select-me-text more words</div>
 <a id="link" href="red.html">go red</a>
+<select id="sel2" style="position:fixed;top:230px;left:20px;font-size:16px;width:160px" onchange="document.title='Select:'+this.value">
+  <option value="alpha">Alpha</option>
+  <option value="beta">Beta</option>
+  <option value="gamma" disabled>Gamma</option>
+</select>
+<input id="color" type="color" value="#ff0000" style="position:fixed;top:270px;left:20px;width:48px;height:24px" onchange="document.title='Color:'+this.value">
+<input id="file" type="file" style="position:fixed;top:300px;left:20px;font-size:14px" onchange="document.title='File:'+(this.files[0]?this.files[0].name:'none')">
+<button id="alert" style="position:fixed;top:340px;left:20px;width:70px;height:26px" onclick="alert('hi');document.title='AlertDone'">alert</button>
+<button id="confirm" style="position:fixed;top:340px;left:100px;width:70px;height:26px" onclick="document.title='Confirm:'+confirm('ok?')">confirm</button>
+<button id="prompt" style="position:fixed;top:340px;left:180px;width:70px;height:26px" onclick="document.title='Prompt:'+prompt('nm?','d')">prompt</button>
+<img id="tip" alt="tip-text" width="60" height="26" style="position:fixed;top:340px;left:270px;background:#4488cc" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+<button id="probe" style="position:fixed;top:380px;left:20px;width:110px;height:24px" onclick="document.title='Probe:'+document.getElementById('color').value">probe</button>
 <div class="blk"><p>first needle-item here</p></div>
 <div class="blk"><p>second needle-item here</p></div>
 <div class="blk"><p>third needle-item here</p></div>
@@ -70,10 +85,17 @@ fi
 export DISPLAY="$DISPLAY_NUM"
 unset WAYLAND_DISPLAY
 
-rm -f "$WS" "$LOG" "$LOG2" "$LOG3"
-ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 34 --workspace "$WS")
+echo "upload-payload" > /tmp/shell-launch-regression-upload.txt
+rm -f "$WS" "$WS.history.json" "$WS.bookmarks.json" "$LOG" "$LOG2" "$LOG3"
+ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 62 --workspace "$WS")
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then
   ARGS+=(--mcp "$SHELL_LAUNCH_MCP" --bridge "${SHELL_LAUNCH_BRIDGE:-/root/g3/bin/servo-bridge}" --spool "${SHELL_LAUNCH_SPOOL:-/tmp/shell-launch-spool}")
+fi
+GSPOOL="${SHELL_LAUNCH_GRAPH_SPOOL:-/tmp/shell-launch-graph-spool}"
+GDATA="${SHELL_LAUNCH_GRAPH_ROOT:-/tmp/shell-launch-graph-data}"
+if [ -n "${SHELL_LAUNCH_BG_CLI:-}" ]; then
+  rm -rf "$GSPOOL" "$GDATA"
+  ARGS+=(--graph-spool "$GSPOOL" --graph-root "$GDATA" --bg-cli "$SHELL_LAUNCH_BG_CLI")
 fi
 "$BIN" "${ARGS[@]}" > "$LOG" 2>&1 &
 APP_PID=$!
@@ -221,6 +243,132 @@ sleep 0.9
 xdotool key ctrl+r
 sleep 0.9
 
+# embedder controls：<select> 下拉（Down → Enter 选 Beta）
+xdotool mousemove --window "$WID" 50 245
+sleep 0.1
+xdotool click 1
+sleep 0.6
+xdotool key Down
+sleep 0.2
+xdotool key Return
+sleep 0.6
+
+# <input type=color>：右移选 #00ff00 → Enter
+xdotool mousemove --window "$WID" 44 282
+sleep 0.1
+xdotool click 1
+sleep 0.6
+xdotool key Right
+sleep 0.2
+xdotool key Return
+sleep 0.6
+
+# 点击 probe 按钮读取 color input 当前值（Servo 颜色选择响应不派发 change 事件）
+xdotool mousemove --window "$WID" 70 392
+sleep 0.1
+xdotool click 1
+sleep 0.6
+
+# <input type=file>：输入路径 → Enter
+xdotool mousemove --window "$WID" 60 312
+sleep 0.1
+xdotool click 1
+sleep 0.6
+xdotool type --delay 20 "/tmp/shell-launch-regression-upload.txt"
+sleep 0.3
+xdotool key Return
+sleep 0.8
+
+# alert / confirm（Esc 取消 → Enter 确认）/ prompt（键入 z）
+xdotool mousemove --window "$WID" 55 353
+sleep 0.1
+xdotool click 1
+sleep 0.6
+xdotool key Return
+sleep 0.6
+xdotool mousemove --window "$WID" 135 353
+sleep 0.1
+xdotool click 1
+sleep 0.6
+xdotool key Escape
+sleep 0.6
+xdotool mousemove --window "$WID" 135 353
+sleep 0.1
+xdotool click 1
+sleep 0.6
+xdotool key Return
+sleep 0.6
+xdotool mousemove --window "$WID" 215 353
+sleep 0.1
+xdotool click 1
+sleep 0.6
+xdotool type --delay 30 "z"
+sleep 0.2
+xdotool key Return
+sleep 0.6
+
+# tooltip（img alt 悬停显示 → 移开隐藏）
+xdotool mousemove --window "$WID" 300 353
+sleep 1.5
+xdotool mousemove --window "$WID" 500 420
+sleep 0.6
+
+# 重新载入首页恢复标题 → 书签 Ctrl+D 添加 index
+xdotool key ctrl+r
+sleep 1.0
+xdotool key ctrl+d
+sleep 0.4
+
+# 导航到 red 并添加书签 → Ctrl+B 书签面板 → Enter 打开 index
+xdotool key ctrl+l
+sleep 0.2
+xdotool type --delay 20 "127.0.0.1:$PORT/red.html"
+sleep 0.2
+xdotool key Return
+sleep 1.4
+xdotool key ctrl+d
+sleep 0.4
+xdotool key ctrl+b
+sleep 0.5
+xdotool key Return
+sleep 1.5
+
+# 历史面板 Ctrl+H → Down → Enter（red）
+xdotool key ctrl+h
+sleep 0.5
+xdotool key Down
+sleep 0.2
+xdotool key Return
+sleep 1.5
+
+# 标签页：Ctrl+T 新标签 → 导航 blue → Ctrl+Tab 切回 → Ctrl+Shift+Tab → Ctrl+W 关闭
+xdotool key ctrl+t
+sleep 1.0
+xdotool key ctrl+l
+sleep 0.2
+xdotool type --delay 20 "127.0.0.1:$PORT/blue.html"
+sleep 0.2
+xdotool key Return
+sleep 1.5
+xdotool key ctrl+Tab
+sleep 1.5
+xdotool key ctrl+shift+Tab
+sleep 1.5
+xdotool key ctrl+w
+sleep 1.5
+
+if [ -n "${SHELL_LAUNCH_BG_CLI:-}" ]; then
+  # 图谱搜索：Ctrl+G → 键入 needle → Enter 搜索 → Enter 打开命中（index.html）
+  xdotool key ctrl+g
+  sleep 0.5
+  xdotool type --delay 30 "needle"
+  sleep 0.3
+  xdotool key Return
+  sleep 1.0
+  xdotool key Return
+  sleep 1.6
+fi
+
 wait "$APP_PID"
 APP_EXIT=$?
 
@@ -328,6 +476,42 @@ check "history back can=true"
 check "history forward can=true"
 check_re 'reload pane=[0-9]+'
 check "workspace saved"
+check_re 'select open pane=1 options=3 selected=0 multiple=false labels=\["Alpha", "Beta", "Gamma"\]'
+check 'select submit pane=1 ids=[1] index=1 label="Beta"'
+check 'page title="Select:beta"'
+check 'color picker open pane=1 value=#ff0000'
+check 'color picker submit pane=1 value=#00ff00 rgb=(0,255,0)'
+check 'page title="Probe:#00ff00"'
+check 'file picker open pane=1 multiple=false directory=false filters=[]'
+check 'file picker submit pane=1 multiple=false directory=false paths=["/tmp/shell-launch-regression-upload.txt"]'
+check 'page title="File:shell-launch-regression-upload.txt"'
+check 'dialog open pane=1 kind=Alert message="hi"'
+check 'dialog confirm pane=1 kind=Alert value=""'
+check 'page title="AlertDone"'
+check 'dialog dismiss pane=1 kind=Confirm'
+check 'page title="Confirm:false"'
+check 'dialog confirm pane=1 kind=Confirm value=""'
+check 'page title="Confirm:true"'
+check 'dialog open pane=1 kind=Prompt message="nm?" input="d"'
+check 'dialog confirm pane=1 kind=Prompt value="dz"'
+check 'page title="Prompt:dz"'
+check 'tooltip show pane=1 text="tip-text"'
+check 'tooltip hide pane=1'
+check 'tab init index=1/1 panes=1 focused=1'
+check "bookmark add url=http://127.0.0.1:$PORT/index.html title=\"Shell Launch Regression\" count=1"
+check "bookmark add url=http://127.0.0.1:$PORT/red.html title=\"Red Pane\" count=2"
+check 'bookmarks open entries=2'
+check "bookmark select url=http://127.0.0.1:$PORT/index.html"
+check 'history open entries='
+check "history select url=http://127.0.0.1:$PORT/red.html"
+check_re 'tab new index=2/2 title="New Tab" focused=1 urls=\["about:blank", "about:blank"\]'
+check 'tab title index=2/2 title="Blue Pane"'
+check_re 'tab switch index=1/2 title="Red Pane" focused=1 urls=\["http://127.0.0.1:[0-9]+/red.html", "http://127.0.0.1:[0-9]+/blue.html"\]'
+check_re 'tab switch index=2/2 title="Blue Pane" focused=1 urls=\["http://127.0.0.1:[0-9]+/blue.html", "about:blank"\]'
+check 'tab closed title="Blue Pane" remaining=1'
+check_re 'tab close index=1/1 title="Red Pane" focused=1'
+check 'history saved path='
+check 'bookmarks saved path='
 check_re '^\[shell-launch\] frames=[0-9]+ fences_ok=[0-9]+ gl_fences_ok=[0-9]+ panes=2 views=2 focused=[0-9]+ active_surfaces=2 pixels=700000 non_blank=[1-9][0-9]* red=[0-9]+ blue=[0-9]+ complete=true .* find=needle-item=3 .* present=[1-9][0-9]* exit=0$'
 check "fences_ok="
 
@@ -350,6 +534,30 @@ if [ -n "$SAVED_STATE" ] && [ "$SAVED_STATE" = "$RESTORED_STATE" ]; then
 else
   echo "FAIL: workspace roundtrip saved='$SAVED_STATE' restored='$RESTORED_STATE'"
   FAIL=1
+fi
+
+if [ -n "${SHELL_LAUNCH_BG_CLI:-}" ]; then
+  check_re 'graph spool ready dir=.* stream=shell-launch epoch=1 next_seq=1'
+  check_re 'graph spool visit stream=shell-launch epoch=1 seq=[0-9]+ node=n-0001-[0-9]+ url=http://127.0.0.1:[0-9]+/index.html title="Shell Launch Regression" text_len=[1-9][0-9]* parent=none edge=LINK_CLICK'
+  check_re 'graph ingest status=Some\(0\) output="ingest: events=[1-9][0-9]* visits=[1-9][0-9]*.*crc_fail=0 bad_lines=0 unknown_kind=0'
+  check_re 'graph search query="needle" hits=[1-9][0-9]*'
+  check_re 'graph hit index=0 node=n-0001-[0-9]+ title="Shell Launch Regression" url=http://127.0.0.1:[0-9]+/index.html'
+  check "graph select url=http://127.0.0.1:$PORT/index.html"
+  check 'edge=REOPEN_FROM_GRAPH'
+  STATS="$("$SHELL_LAUNCH_BG_CLI" --root "$GDATA" stats 2>&1 || true)"
+  if printf '%s' "$STATS" | grep -qE 'nodes=[1-9][0-9]* edges=[1-9][0-9]*'; then
+    echo "PASS: graph stats ($STATS)"
+  else
+    echo "FAIL: graph stats ($STATS)"
+    FAIL=1
+  fi
+  GSEARCH="$("$SHELL_LAUNCH_BG_CLI" --root "$GDATA" search --json needle 2>&1 || true)"
+  if printf '%s' "$GSEARCH" | grep -qF '"title":"Shell Launch Regression"'; then
+    echo "PASS: graph search json"
+  else
+    echo "FAIL: graph search json ($GSEARCH)"
+    FAIL=1
+  fi
 fi
 
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then

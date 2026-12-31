@@ -297,6 +297,83 @@ Windows 交互日志：`present frames=1 size=800x600 canvas=800x600 bright=4598
 
 **仍未做**：无标签页/书签/历史 UI（只有键盘/命令面板后退前进）；`<select>`/`<input type=file|color>`/`alert()`/tooltip 等其它 embedder control 仍忽略；右键菜单为 Servo 英文标签；IME 候选框仅调用 `set_ime_cursor_area`（未自绘候选窗，真实中文 IME 需人工验证）；WebGL external image 因 `connection()/adapter()` 返回 `None` 不可用；窗口缩放后首帧回读可能为过渡帧（下一帧正确）；统计仍每帧回读窗口帧缓冲（未做零回读统计）。
 
+## 4.9 embedder controls + 历史/书签/标签页 + browse-graph 联动 + fork 0006（2026-12-31 续）
+
+**背景**：§4.8 的「仍未做」里列着 `<select>`/`<input type=file|color>`/`alert()`/tooltip 等 embedder control 仍被忽略、无标签页/书签/历史 UI。本轮补齐日常入口的这三块，并接上 `browse-graph` 的 Spool → ingest → 图谱搜索闭环。
+
+### 4.9.1 embedder controls（自绘叠加层）
+
+- `LaunchDelegate::show_embedder_control` 处理 Servo `EmbedderControl` 全部 7 个变体（`SelectElement` 单选/多选、`ServoColorPicker`、`ServoFilePicker`、`ServoSimpleDialog`（Alert/Confirm/Prompt）、`ServoInputMethod`、`ContextMenu`、`Tooltip`），各自存入 `PaneControls` 的槽位并记录日志（`select control pane=… position=(…) options=N multiple=…`、`color picker control pane=… color=#rrggbb`、`file picker control pane=… multiple=… directory=… filters=[…] current=0`、`dialog control pane=… kind=Alert|Confirm|Prompt message="…"`、`tooltip control pane=… text="…"`）；`hide_embedder_control` 清槽。
+- `sync_controls` → `poll_controls` 把控件转成 `App::overlay: Option<Overlay>`（`SelectOverlay`/`ColorOverlay`/`DialogOverlay`/`FileOverlay`），状态机复用 `crates/shell-widgets`（`SelectPopup`/`ColorPicker`/`SimpleDialog`/`FilePicker`/`Tooltip`）；`on_key`/`handle_mouse_button` 顶部优先拦截 overlay；`draw_ui_overlay` 自绘下拉列表（高亮 + 禁用项灰显）、16 色调色板（`COLOR_PALETTE` + `[Select]`/`[Dismiss]`）、对话框（`ALERT/CONFIRM/PROMPT` + `[OK]`/`[Cancel]`）、文件路径输入框、tooltip（跟随 img 位置）与 IME 预编辑浮层（`ime_preedit` 非空时在 `ime_area_last` 下方画 `[preedit]`）。
+- 提交语义：select 传扁平化 option id（`ids=[1]` 对应 Servo `list_of_options().enumerate()`；多选 `Space` 切换 + `Enter` 提交）；color `Enter` → `select(Some("#rrggbb"))` + `submit()`，`Esc` → `select(None)` + `submit()`；confirm/alert `Enter` → `confirm()`、`Esc` → `dismiss()`；prompt 先 `set_current_value` 再 `confirm()`；file 输入 `;` 分隔路径 `Enter` → `select(&paths)` + `submit()`、`Esc` → `dismiss()`；tooltip 悬停显示、移开 `hide_control`。
+- **Windows 系统输入法修正**：overlay 激活时 `window.set_ime_allowed(false)`（日志 `ime allowed=false/true`），并在 `Ime::Commit` 时兜底把文本写入 overlay 输入（`ime commit overlay text=…`）——修复 Windows 下系统拼音输入法吞掉 overlay 的 `Enter`（被用于提交预编辑）并把键入字母组合成中文的问题；overlay 关闭后恢复 `set_ime_allowed(true)`，地址栏/查找/面板等文本 UI 模式继续走 `Ime::Preedit`/`Ime::Commit`（`ime preedit ui text=…` / `ime commit ui mode=address text=…`）。
+- **Servo v0.9.0 fork bug（`0006`）**：`<select>` 点击后 Servo `HTMLSelectElement::handle_event` 用 `*event.upcast::<Event>().type_() != *"blur"` 判断，`show_menu` 之后紧跟的 focus 事件立刻 `hide_control`，下拉控件闪现即消失、点击 `<select>` 毫无反应；上游 `servo/servo` main 已改为 `== *"blur"`（经 `raw.githubusercontent.com` 核对），fork 同步改为 `== "blur"` 并新增 `servo-core/fork/0006-gate3-select-hide-control-on-blur.patch`（WSL `/root/g0c/servo` 与 Windows `D:/capy-build/g0-fork/servo` 均已应用；`servo-core` 的 `wpt-smoke.yml`/`b14-macos-servo-bridge.yml`/`fork/build-servoshell-linux.sh` 补丁链已加入 `0006`）。
+- 备注：Servo 的 `EmbedderControl::Tooltip` 只由 `<img alt>` 悬停触发（`title` 属性不触发，`document_event_handler.rs` 仅处理 alt）；`<input type=color>` 的选择响应只 `set_value`、不派发 `change` 事件（回归用 probe 按钮读 `input.value` 验证）。
+
+**WSL2 手动 E2E（`/tmp/manual-controls-test.log`，Xvfb `:97`，端口 8795）**：
+
+```text
+select open pane=1 options=4 selected=0 multiple=false labels=["Alpha", "Beta", "Gamma", "Delta"]
+select submit pane=1 ids=[1] index=1 label="Beta"        → page title="Select:beta"
+color picker submit pane=1 value=#00ff00 rgb=(0,255,0)
+file picker submit pane=1 … paths=["/tmp/shell-launch-upload.txt"] → page title="File:shell-launch-upload.txt"
+dialog confirm pane=1 kind=Alert value=""                → page title="AlertDone"
+dialog dismiss pane=1 kind=Confirm                       → page title="Confirm:false"
+dialog confirm pane=1 kind=Confirm value=""              → page title="Confirm:true"
+dialog confirm pane=1 kind=Prompt value="defx"           → page title="Prompt:defx"
+tooltip control pane=1 text="tip-text" → tooltip show pane=1 text="tip-text" x=330 y=203 → tooltip hide pane=1
+```
+
+### 4.9.2 历史 / 书签 / 标签页
+
+- CLI 新增 `--history PATH`/`--bookmarks PATH`（缺省由 `--workspace` 派生 `<ws>.history.json`/`<ws>.bookmarks.json`）；`HistoryEntry`/`Bookmark`/`TabState{title, urls: Vec<(PaneId, String)>, focused}`；`filter_history` 倒序最多 8 条、大小写不敏感匹配 url/title，`filter_bookmarks` 同理。
+- 快捷键：`Ctrl+H` 历史面板、`Ctrl+B` 书签面板、`Ctrl+D` 切换书签、`Ctrl+T` 新标签、`Ctrl+Tab`/`Ctrl+Shift+Tab` 切换、`Ctrl+W` 关闭（仅剩一个标签时忽略）；命令面板扩到 17 命令（新增 `cmd:history`/`cmd:bookmarks`/`cmd:new-tab`/`cmd:next-tab`/`cmd:bookmark-add`/`cmd:graph-search`/`cmd:graph-ingest`）；HUD 增加 `tab={}/{}`。
+- `pending_nav`（`Option<(PaneId, String, Instant)>`，900ms）：`navigate()`/`load_tab()` 设置，`step()` 在窗口期内跳过 URL/标题同步，避免切标签/导航瞬间的旧 URL/旧标题写进历史与标签标题；`record_visit` 每帧按 `last.url` 去重记录，标题由 `update_titles` 回填。
+- 日志：`history open entries=N`、`history select url=…`、`history cancel`、`history add url=… title="…" count=N`、`history title url=… title="…"`、`bookmarks open entries=N`、`bookmark add/remove/select`、`bookmarks cancel`、`tab init index=1/1 panes=1 focused=1`、`tab title index=… title="…"`、`tab new index=2/2 … urls=[…]`、`tab switch index=… urls=[…]`、`tab close index=…`、`tab closed title="…" remaining=N`、`history saved path=… count=N`、`bookmarks saved path=… count=N`。
+- WSL2 手动 E2E（`/tmp/manual-history-tabs-test.log`，Xvfb `:96`，端口 8794）：书签添加/面板选择、历史面板 Down+Enter 选 red、标签新建→导航 blue→切回 red→切回 blue→关闭回 red、退出保存文件（history 8 条 / bookmarks 2 条）。
+
+### 4.9.3 browse-graph 联动（Spool → ingest → 图谱搜索）
+
+- CLI 新增 `--graph-spool DIR`、`--graph-stream ID`（默认 `shell-launch`）、`--graph-root DIR`、`--bg-cli PATH`；新增直接依赖 `crc32fast = "1"`、`sha2 = "0.10"`。
+- `SpoolWriter`：`open` 扫描 `<dir>/<stream>/*.jsonl` 取最大 epoch/seq → 新 epoch = max_epoch+1、seq 继续递增，段文件 `<first_seq:010>.jsonl`；`next_node_id()` = `n-{epoch:04}-{seq+1:06}`；`write_visit(body)` 用 `canonical_json`（显式递归按键排序，因依赖树启用 `serde_json/preserve_order`）算 `crc32`（8 位小写 hex），写 Envelope `{stream_id, producer_epoch, event_seq, kind:"visit", crc32, body}`；日志 `graph spool ready dir=… stream=… epoch=1 next_seq=1`。
+- 访问上报：`record_visit` 新增历史条目且配置了 spool 时设 `pending_visit`（`parent = last_node_id`、`edge_type = next_edge_type.take()` 默认 `LINK_CLICK`，历史/书签/图谱命中打开为 `REOPEN_FROM_GRAPH`）；`step()` 末尾在页面 `complete` 且标题非空后 `eval_js` 取 `document.body.innerText.slice(0, 4000)`，写 body（`node_id/url/title/text/semantic_hash:"sha256:…"/actor:"human"/lease_epoch:1` + 可选 `parent/edge_type`），成功后 `last_node_id = node_id`，日志 `graph spool visit stream=shell-launch epoch=1 seq=1 node=n-0001-000001 url=… title="…" text_len=45 parent=none edge=LINK_CLICK`。
+- Ingest：`run_graph_ingest()` 调 `bg-cli --root <root> ingest <spool>`（`Ctrl+G` 打开面板前与 `finish()` 各一次），日志 `graph ingest status=Some(0) output="ingest: events=… visits=… crc_fail=0 … → ledger_seq=…"`；未配置时 `graph ingest skipped no bg-cli/graph-root/graph-spool`。
+- 搜索面板：`Ctrl+G` → `InputMode::Graph(q)`；首次 `Enter`（或查询变化/无命中）执行 `bg-cli --root <root> search --json --limit 8 <q>`，解析 JSON 数组为 `GraphHit{node_id,title,url,snippet}`（`graph search query="needle" hits=N`、`graph hit index=… node=… title="…" url=… snippet="…"`）；↑↓ 选择，再 `Enter` 打开命中（`graph select url=…` → `navigate` + `REOPEN_FROM_GRAPH` 边）；`Esc` → `graph cancel`；无 `bg-cli` → `graph search unavailable no bg-cli`。
+
+**WSL2 手动 E2E（`/tmp/manual-graph-test.log`，Xvfb `:95`，端口 8793，`/root/g3/bin/bg-cli`）**：
+
+```text
+graph spool visit stream=shell-launch epoch=1 seq=1 node=n-0001-000001 url=http://127.0.0.1:8793/index.html title="Index Page" text_len=45 parent=none edge=LINK_CLICK
+graph spool visit … seq=2 … parent=n-0001-000001 edge=LINK_CLICK
+graph ingest status=Some(0) output="ingest: events=2 visits=2 … edges=1 … crc_fail=0 … → ledger_seq=3"
+graph search query="needle" hits=1 → graph hit index=0 node=n-0001-000001 title="Index Page" …
+graph select url=http://127.0.0.1:8793/index.html → graph spool visit … seq=3 … parent=n-0001-000002 edge=REOPEN_FROM_GRAPH
+退出 ingest: events=1 visits=1 … skipped_acked=2 → ledger_seq=5；bg-cli stats: nodes=3 edges=2 gaps=0 ledger_seq=5
+```
+
+### 4.9.4 回归与单测
+
+- `tools/shell-launch/regression.sh`：`--seconds 62`；页面新增 `<select id="sel2">`（Alpha/Beta/Gamma(disabled)）、`<input id=color type=color value=#ff0000>`、`<input id=file type=file>`、alert/confirm/prompt 按钮、`<img id=tip alt="tip-text">`、probe 按钮；新增步骤 select（Down+Enter）、color（Right+Enter → probe）、file（键入路径+Enter）、alert（Enter）、confirm（Esc → Enter）、prompt（键入 z + Enter）、tooltip（悬停→移开）、`Ctrl+R` 恢复标题、`Ctrl+D` 书签、导航 red、`Ctrl+D`、`Ctrl+B`+Enter、`Ctrl+H`+Down+Enter、`Ctrl+T`+导航 blue、`Ctrl+Tab`、`Ctrl+Shift+Tab`、`Ctrl+W`；`SHELL_LAUNCH_BG_CLI` 设置时追加 `Ctrl+G` + `needle` + Enter + Enter，断言 `graph spool ready/visit/ingest/search/hit/select` + `edge=REOPEN_FROM_GRAPH`，最后跑 `bg-cli stats` 与 `bg-cli search --json needle`。
+- WSL2 普通 + MCP（含图谱）两模式 `LAUNCH_REGRESSION_EXIT=0`；图谱 `PASS: graph stats (nodes=17 edges=16 gaps=0 provenance=0 purged=0 ledger_seq=33)`、`PASS: graph search json`。
+- `cargo test --offline --bin shell-launch`：5 passed（新增 `select_options_flatten_and_color_hex`、`history_and_bookmark_filtering`、`spool_writer_envelope_and_crc`，后者断言 `canonical_json` 键排序与 sha256 已知值）。
+
+**Windows 原生（`shell-launch.exe` 重建后，`win-input-test.ps1` 扩展）**：`win-input-page/index.html` 新增 select/color/file/alert/confirm/prompt/img tip/probe，新增 `blue.html`；前段保留系统 IME 键入（`ime preedit ui text="http://…"` → `ime commit ui mode=address text="http://127.0.0.1:8789/red.html"`），后段 `ImmAssociateContext(hwnd, 0)` 解除输入法关联以确定性注入原始按键。全流程 `exit=0`：
+
+```text
+select open pane=1 options=3 selected=0 multiple=false labels=["Alpha", "Beta", "Gamma"]
+ime allowed=false → select submit pane=1 ids=[1] index=1 label="Beta" → ime allowed=true → page title="Select:beta"
+color picker submit pane=1 value=#00ff00 rgb=(0,255,0) → page title="Probe:#00ff00"
+file picker submit pane=1 multiple=false directory=false paths=["C:/tmp/win-upload.txt"] → page title="File:win-upload.txt"
+dialog confirm pane=1 kind=Alert value="" → page title="AlertDone"
+dialog dismiss pane=1 kind=Confirm → page title="Confirm:false"；dialog confirm pane=1 kind=Confirm value="" → page title="Confirm:true"
+dialog confirm pane=1 kind=Prompt value="dz" → page title="Prompt:dz"
+tooltip show pane=1 text="tip-text" → tooltip hide pane=1
+bookmark add url=…/index.html count=1 → bookmark add url=…/red.html count=2 → bookmarks open entries=2 → bookmark select url=…/index.html
+history open entries=5 → history select url=…/red.html
+tab new index=2/2 title="New Tab" focused=1 urls=["about:blank"] → 地址栏 blue → tab switch index=1/2 title="Red Page" → tab switch index=2/2 title="Blue Page" → tab close index=1/1 title="Red Page" → tab closed title="Blue Page" remaining=1
+frames=1035 … title="Red Page" url=http://127.0.0.1:8789/red.html present=253 exit=0
+```
+
 ## 5. 风险
 
 - **渲染接线**：§4.8 起多窗格为**单一共享 GL 上下文 + 每窗格 RGBA8 FBO 纹理**，`GpuPresenter` 直接 `glBlitFramebuffer` 合成到窗口 widget surface（UI 叠加层为透明纹理 + GLSL 着色器混合），不再逐窗格回读/CPU 拼接/整幅上传；每窗格仍各自持有 Servo 进程内渲染线程与 WebView，窗格数增长时内存线性增加（恢复 3 窗格约 900MB+）；`connection()/adapter()` 返回 `None` 使 WebGL external image 不可用；统计仍每帧回读窗口帧缓冲（`composite`/`present` 日志与回归断言依赖）。Dock 仍用 `WindowPresenter`（CPU 360×120 画布）。

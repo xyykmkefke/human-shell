@@ -4,4 +4,16 @@
 <input id="q" oninput="document.title='Typed:'+this.value">
 <div id="sel">select-me-text more words</div>
 <a id="link" href="red.html">go red</a>
+<select id="sel2" style="position:fixed;top:230px;left:20px;font-size:16px;width:160px" onchange="document.title='Select:'+this.value">
+  <option value="alpha">Alpha</option>
+  <option value="beta">Beta</option>
+  <option value="gamma" disabled>Gamma</option>
+</select>
+<input id="color" type="color" value="#ff0000" style="position:fixed;top:270px;left:20px;width:48px;height:24px" onchange="document.title='Color:'+this.value">
+<input id="file" type="file" style="position:fixed;top:300px;left:20px;font-size:14px" onchange="document.title='File:'+(this.files[0]?this.files[0].name:'none')">
+<button id="alert" style="position:fixed;top:340px;left:20px;width:70px;height:26px" onclick="alert('hi');document.title='AlertDone'">alert</button>
+<button id="confirm" style="position:fixed;top:340px;left:100px;width:70px;height:26px" onclick="document.title='Confirm:'+confirm('ok?')">confirm</button>
+<button id="prompt" style="position:fixed;top:340px;left:180px;width:70px;height:26px" onclick="document.title='Prompt:'+prompt('nm?','d')">prompt</button>
+<img id="tip" alt="tip-text" width="60" height="26" style="position:fixed;top:340px;left:270px;background:#4488cc" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+<button id="probe" style="position:fixed;top:380px;left:20px;width:110px;height:24px" onclick="document.title='Probe:'+document.getElementById('color').value">probe</button>
 </body></html>

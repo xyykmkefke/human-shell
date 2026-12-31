@@ -6846,6 +6846,7 @@ dependencies = [
  "shell-compositor",
  "shell-hud",
  "shell-tiling",
+ "shell-widgets",
  "surfman",
  "tracing",
  "url",

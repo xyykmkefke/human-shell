@@ -374,6 +374,8 @@ tab new index=2/2 title="New Tab" focused=1 urls=["about:blank"] → 地址栏 b
 frames=1035 … title="Red Page" url=http://127.0.0.1:8789/red.html present=253 exit=0
 ```
 
+**CI / 发布（`v1.3.2`）**：`release.yml` 的 `build-linux-shell-launch` job 在 run `52984885609` 成功构建 Linux `shell-launch`（`human-shell-x86_64-unknown-linux-gnu.tar.gz` 50781483 B，SHA256 `d392e120…`）；要点：servo 克隆必须放在 human-shell 工作区之外（`$RUNNER_TEMP/servo-build`），否则 cargo 会把 `servo/components/servo` 当作本仓 workspace 成员、继承 human-shell 根 manifest 的 `[workspace.package]`（无 `rust-version`）而 manifest 解析失败（首次 run `52982734327` 即此原因，WSL 本地以嵌套/非嵌套克隆复现确认）；`shell-launch.exe`（188578304 B，SHA256 `C12C5B72…ACAB4`）经 API 上传到 `v1.3.2` Release（asset id 978712937，下载 HTTP 206 `MZ`）。
+
 ## 5. 风险
 
 - **渲染接线**：§4.8 起多窗格为**单一共享 GL 上下文 + 每窗格 RGBA8 FBO 纹理**，`GpuPresenter` 直接 `glBlitFramebuffer` 合成到窗口 widget surface（UI 叠加层为透明纹理 + GLSL 着色器混合），不再逐窗格回读/CPU 拼接/整幅上传；每窗格仍各自持有 Servo 进程内渲染线程与 WebView，窗格数增长时内存线性增加（恢复 3 窗格约 900MB+）；`connection()/adapter()` 返回 `None` 使 WebGL external image 不可用；统计仍每帧回读窗口帧缓冲（`composite`/`present` 日志与回归断言依赖）。Dock 仍用 `WindowPresenter`（CPU 360×120 画布）。

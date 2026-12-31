@@ -1,6 +1,7 @@
 //! human-shell · 日常入口 `shell-launch`（M1–M4）：
-//! 真实 winit 窗口 + `ShellSession` + 进程内 Servo `RenderingContext` 渲染页面，
-//! 支持地址栏（`Ctrl+L`）、页内查找（`Ctrl+F`）、命令面板（`Ctrl+Shift+P`）、
+//! 真实 winit 窗口 + `ShellSession` + 每窗格独立 Servo `WebView`/`RenderingContext`，
+//! 按平铺布局把各窗格像素合成到主画面（CPU 拼接）；支持地址栏（`Ctrl+L`）、
+//! 页内查找（`Ctrl+F`，滚动定位 + Enter 下一个命中）、命令面板（`Ctrl+Shift+P`）、
 //! 平铺键位（`Ctrl+Shift+H/V/W`、`Alt+H/J/K/L`）、工作区持久化（`--workspace`）
 //! 与 Handoff Dock 接管闭环（`--mcp`/`--bridge`/`--spool`，经 `browserd-mcp` 控制面）。
 //!
@@ -8,9 +9,6 @@
 //!   shell-launch [url] [--frames N] [--seconds S] [--title TEXT]
 //!                [--workspace PATH] [--mcp PATH --bridge PATH --spool DIR]
 //!                [--auto-release-ms N]
-//!
-//! 默认 `about:blank` 且交互运行直到关闭窗口；带 `--frames`/`--seconds` 时自动退出并输出
-//! `[shell-launch] ... exit=0|1`。
 
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -28,8 +26,9 @@ use gleam::gl;
 use serde_json::{json, Value};
 use servo::{RenderingContext, ServoBuilder, WebView, WebViewBuilder, WebViewDelegate};
 use shell_app::{Action, Keymap, ShellSession};
+use shell_compositor::SurfaceSpec;
 use shell_hud::PaletteState;
-use shell_tiling::Rect;
+use shell_tiling::{PaneId, Rect};
 use surfman::{
     Connection, ContextAttributeFlags, ContextAttributes, GLApi, GLVersion, SurfaceAccess,
     SurfaceType,
@@ -605,6 +604,55 @@ fn run_mcp_handoff(
 }
 
 // ---------------------------------------------------------------------------
+// 每窗格独立 WebView 视图 + JS 辅助
+// ---------------------------------------------------------------------------
+
+struct PaneView {
+    pane: PaneId,
+    context: Rc<HeadlessTileContext>,
+    delegate: Rc<LaunchDelegate>,
+    webview: WebView,
+}
+
+fn eval_js(
+    webview: &WebView,
+    servo: &servo::Servo,
+    script: &str,
+    timeout_ms: u64,
+) -> Option<String> {
+    let slot: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let slot2 = slot.clone();
+    webview.evaluate_javascript(script, move |r| {
+        let s = match r {
+            Ok(servo::JSValue::String(s)) => s,
+            Ok(other) => format!("{other:?}"),
+            Err(e) => format!("err:{e:?}"),
+        };
+        *slot2.borrow_mut() = Some(s);
+    });
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(timeout_ms) && slot.borrow().is_none() {
+        servo.spin_event_loop();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let out = slot.borrow().clone();
+    out
+}
+
+fn draw_top_bar(context: &HeadlessTileContext, color: (f32, f32, f32, f32)) {
+    let _ = context.make_current();
+    let gl = context.gleam_gl_api();
+    let fb = context.current_framebuffer().unwrap_or(0);
+    let size = context.size();
+    gl.bind_framebuffer(gl::FRAMEBUFFER, fb);
+    gl.enable(gl::SCISSOR_TEST);
+    gl.scissor(0, size.height as i32 - 4, size.width as i32, 4);
+    gl.clear_color(color.0, color.1, color.2, color.3);
+    gl.clear(gl::COLOR_BUFFER_BIT);
+    gl.disable(gl::SCISSOR_TEST);
+}
+
+// ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
 
@@ -619,18 +667,17 @@ struct App {
     cli: Cli,
     session: ShellSession,
     keymap: Keymap,
-    pane: Option<shell_tiling::PaneId>,
     window: Option<Window>,
-    webview: Option<WebView>,
     servo: Option<servo::Servo>,
-    context: Option<Rc<HeadlessTileContext>>,
-    delegate: Option<Rc<LaunchDelegate>>,
+    views: Vec<PaneView>,
     frames: u32,
     fences_ok: u32,
     gl_fences_ok: u32,
     started: Instant,
     exiting: bool,
     last_readback: Option<(usize, usize, usize)>,
+    last_blue: usize,
+    last_sig: Option<(usize, usize, bool, bool)>,
     readback_count: u32,
     exit_code: i32,
     restored: bool,
@@ -701,18 +748,17 @@ impl App {
             cli,
             session,
             keymap: Keymap::default_map(),
-            pane: None,
             window: None,
-            webview: None,
             servo: None,
-            context: None,
-            delegate: None,
+            views: Vec::new(),
             frames: 0,
             fences_ok: 0,
             gl_fences_ok: 0,
             started: Instant::now(),
             exiting: false,
             last_readback: None,
+            last_blue: 0,
+            last_sig: None,
             readback_count: 0,
             exit_code: 0,
             restored,
@@ -735,10 +781,18 @@ impl App {
         self.cli.frames.is_some() || self.cli.seconds.is_some()
     }
 
+    fn focused_pane(&self) -> PaneId {
+        self.session.delegate.tiling().focused
+    }
+
+    fn focused_view(&self) -> Option<&PaneView> {
+        let focused = self.focused_pane();
+        self.views.iter().find(|v| v.pane == focused)
+    }
+
     fn load_complete(&self) -> bool {
-        self.delegate
-            .as_ref()
-            .map(|d| d.complete.get())
+        self.focused_view()
+            .map(|v| v.delegate.complete.get())
             .unwrap_or(false)
     }
 
@@ -766,9 +820,8 @@ impl App {
 
     fn refresh_title(&mut self) {
         let page = self
-            .webview
-            .as_ref()
-            .and_then(|w| w.page_title())
+            .focused_view()
+            .and_then(|v| v.webview.page_title())
             .unwrap_or_default();
         let title = match &self.mode {
             InputMode::Address(q) => format!("地址栏: {q} — shell-launch"),
@@ -795,12 +848,109 @@ impl App {
         }
     }
 
+    fn create_view(&mut self, pane: PaneId, url: Url, width: u32, height: u32) {
+        let Some(servo) = self.servo.as_ref() else {
+            return;
+        };
+        let context = match HeadlessTileContext::new(width, height) {
+            Ok(c) => Rc::new(c),
+            Err(e) => {
+                eprintln!(
+                    "[shell-launch] HeadlessTileContext failed for pane {}: {e}",
+                    pane.0
+                );
+                return;
+            }
+        };
+        let delegate = Rc::new(LaunchDelegate {
+            frames: Cell::new(0),
+            dirty: Cell::new(false),
+            complete: Cell::new(false),
+            saw_progress: Cell::new(false),
+        });
+        let rc: Rc<dyn RenderingContext> = context.clone();
+        let webview = WebViewBuilder::new(servo, rc)
+            .url(url.clone())
+            .hidpi_scale_factor(Scale::new(1.0))
+            .delegate(delegate.clone())
+            .build();
+        log(&format!(
+            "view created pane={} url={} size={}x{}",
+            pane.0, url, width, height
+        ));
+        self.views.push(PaneView {
+            pane,
+            context,
+            delegate,
+            webview,
+        });
+        if self.session.compositor.surface(pane).is_none() {
+            let _ = self
+                .session
+                .compositor
+                .attach(pane, SurfaceSpec::new(width, height, 2), true);
+        }
+    }
+
+    fn sync_views(&mut self) {
+        if self.servo.is_none() {
+            return;
+        }
+        let layout = self.session.layout();
+        let keep: Vec<PaneId> = layout.iter().map(|(p, _)| *p).collect();
+        self.views.retain(|v| keep.contains(&v.pane));
+        for (pane, rect) in &layout {
+            let w = rect.w.round().max(1.0) as u32;
+            let h = rect.h.round().max(1.0) as u32;
+            if let Some(view) = self.views.iter_mut().find(|v| v.pane == *pane) {
+                if view.context.size() != PhysicalSize::new(w, h) {
+                    view.context.resize(PhysicalSize::new(w, h));
+                    view.webview.resize(PhysicalSize::new(w, h));
+                }
+            } else {
+                let url_str = self
+                    .session
+                    .panes
+                    .iter()
+                    .find(|p| p.pane == *pane)
+                    .map(|p| p.url.clone())
+                    .unwrap_or_default();
+                let url = normalize_url(if url_str.is_empty() {
+                    "about:blank"
+                } else {
+                    &url_str
+                })
+                .unwrap_or_else(|| Url::parse("about:blank").expect("about:blank"));
+                self.create_view(*pane, url, w, h);
+            }
+        }
+        for (pane, rect) in &layout {
+            let w = rect.w.round().max(1.0) as u32;
+            let h = rect.h.round().max(1.0) as u32;
+            if self.session.compositor.surface(*pane).is_none() {
+                let _ = self
+                    .session
+                    .compositor
+                    .attach(*pane, SurfaceSpec::new(w, h, 2), true);
+            }
+        }
+        let focused = self.focused_pane();
+        self.current_url = self
+            .session
+            .panes
+            .iter()
+            .find(|p| p.pane == focused)
+            .map(|p| p.url.clone())
+            .unwrap_or_default();
+    }
+
     fn init_servo(&mut self) {
+        let focused = self.focused_pane();
         let start_url = if self.restored && self.cli.url == "about:blank" {
             self.session
                 .panes
                 .iter()
-                .find(|p| p.pane == self.session.delegate.tiling().focused)
+                .find(|p| p.pane == focused)
                 .map(|p| p.url.clone())
                 .filter(|u| !u.is_empty())
                 .unwrap_or_else(|| self.cli.url.clone())
@@ -818,23 +968,16 @@ impl App {
         };
         if !self.restored {
             let title = self.cli.title.clone().unwrap_or_else(|| url.to_string());
-            let pane = self
-                .session
-                .open_pane("human-s1", url.as_str(), &title, "human");
-            self.pane = Some(pane);
-        } else {
-            self.pane = Some(self.session.delegate.tiling().focused);
-        }
-
-        let context = match HeadlessTileContext::new(WIDTH, HEIGHT) {
-            Ok(c) => Rc::new(c),
-            Err(e) => {
-                eprintln!("[shell-launch] HeadlessTileContext failed: {e}");
-                self.exit_code = 2;
-                self.exiting = true;
-                return;
+            if let Some(ps) = self.session.panes.iter_mut().find(|p| p.pane == focused) {
+                ps.session_id = "human-s1".to_string();
+                ps.url = url.to_string();
+                ps.title = title.clone();
+                ps.owner = "human".to_string();
             }
-        };
+            self.session
+                .palette
+                .add("human-s1", &title, url.as_str(), PaletteState::Active);
+        }
         let mut opts = servo::Opts::default();
         opts.multiprocess = false;
         opts.hard_fail = false;
@@ -843,34 +986,16 @@ impl App {
             .preferences(servo::Preferences::default())
             .event_loop_waker(Box::new(NoopWaker))
             .build();
-        let delegate = Rc::new(LaunchDelegate {
-            frames: Cell::new(0),
-            dirty: Cell::new(false),
-            complete: Cell::new(false),
-            saw_progress: Cell::new(false),
-        });
-        let rc: Rc<dyn RenderingContext> = context.clone();
-        let webview = WebViewBuilder::new(&servo, rc)
-            .url(url.clone())
-            .hidpi_scale_factor(Scale::new(1.0))
-            .delegate(delegate.clone())
-            .build();
-        self.context = Some(context);
-        self.delegate = Some(delegate);
-        self.webview = Some(webview);
         self.servo = Some(servo);
         self.current_url = url.to_string();
-        if let Some(pane) = self.pane {
-            if let Some(ps) = self.session.panes.iter_mut().find(|p| p.pane == pane) {
-                ps.url = url.to_string();
-            }
-        }
+        self.sync_views();
         self.started = Instant::now();
         log(&format!(
-            "servo ready url={} restored={} panes={}",
+            "servo ready url={} restored={} panes={} views={}",
             url,
             self.restored,
-            self.session.panes.len()
+            self.session.panes.len(),
+            self.views.len()
         ));
         self.refresh_title();
     }
@@ -880,18 +1005,22 @@ impl App {
             log(&format!("navigate invalid url={raw:?}"));
             return;
         };
-        if let (Some(webview), Some(delegate)) = (self.webview.as_ref(), self.delegate.as_ref()) {
-            delegate.complete.set(false);
-            delegate.saw_progress.set(false);
-            webview.load(url.clone());
+        let focused = self.focused_pane();
+        if let Some(view) = self.views.iter().find(|v| v.pane == focused) {
+            view.delegate.complete.set(false);
+            view.delegate.saw_progress.set(false);
+            view.webview.load(url.clone());
         }
         self.current_url = url.to_string();
-        if let Some(pane) = self.pane {
-            if let Some(ps) = self.session.panes.iter_mut().find(|p| p.pane == pane) {
-                ps.url = url.to_string();
-            }
+        if let Some(ps) = self.session.panes.iter_mut().find(|p| p.pane == focused) {
+            ps.url = url.to_string();
         }
-        log(&format!("navigate url={url}"));
+        log(&format!(
+            "navigate url={} pane={} views={}",
+            url,
+            focused.0,
+            self.views.len()
+        ));
         self.refresh_title();
     }
 
@@ -913,10 +1042,12 @@ impl App {
 
     fn apply_action(&mut self, action: Action, chord: &str) {
         let ok = self.session.apply_action(action);
+        self.sync_views();
         log(&format!(
-            "key {chord} -> {action:?} ok={ok} panes={} focused={}",
+            "key {chord} -> {action:?} ok={ok} panes={} focused={} views={}",
             self.session.panes.len(),
-            self.session.delegate.tiling().focused.0
+            self.session.delegate.tiling().focused.0,
+            self.views.len()
         ));
         match action {
             Action::TogglePalette => {
@@ -961,37 +1092,82 @@ impl App {
         }
     }
 
-    fn run_find(&mut self, query: &str) {
-        let (Some(webview), Some(servo)) = (self.webview.as_ref(), self.servo.as_ref()) else {
-            return;
-        };
+    fn run_find(&mut self, query: &str, advance: bool) {
+        const FIND_JS: &str = r#"(() => {
+  const q = __Q__;
+  const adv = __ADV__;
+  const w = window;
+  if (!w.__shellFind || w.__shellFind.q !== q) { w.__shellFind = { q: q, idx: 0, count: 0 }; }
+  const st = w.__shellFind;
+  if (!q) return JSON.stringify({ count: 0, index: 0 });
+  if (adv && st.count > 0) { st.idx = (st.idx + 1) % st.count; } else { st.idx = 0; }
+  const root = document.body || document.documentElement;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+  const nodes = [];
+  let node;
+  while ((node = walker.nextNode())) nodes.push(node);
+  let count = 0;
+  let target = null;
+  let off = 0;
+  for (const n of nodes) {
+    const t = n.nodeValue || '';
+    let i = 0;
+    while ((i = t.indexOf(q, i)) >= 0) {
+      if (count === st.idx) { target = n; off = i; }
+      count++;
+      i += q.length;
+    }
+  }
+  st.count = count;
+  if (count > 0 && st.idx >= count) st.idx = 0;
+  if (target) {
+    try {
+      const range = document.createRange();
+      range.setStart(target, off);
+      range.setEnd(target, Math.min(target.nodeValue.length, off + q.length));
+      const sel = window.getSelection();
+      if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+      const el = target.parentElement;
+      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' });
+    } catch (e) {}
+  }
+  return JSON.stringify({ count: count, index: st.idx });
+})()"#;
         let q_json = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
-        let script = format!(
-            "(() => {{ const q = {q_json}; const t = document.body ? document.body.innerText : ''; if (!q) return '0'; let i = 0, c = 0; while ((i = t.indexOf(q, i)) >= 0) {{ c += 1; i += q.length; }} return String(c); }})()"
-        );
-        let slot: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-        let slot2 = slot.clone();
-        webview.evaluate_javascript(&script, move |r| {
-            let s = match r {
-                Ok(servo::JSValue::String(s)) => s,
-                Ok(other) => format!("{other:?}"),
-                Err(e) => format!("err:{e:?}"),
+        let adv = if advance { "true" } else { "false" };
+        let script = FIND_JS.replace("__Q__", &q_json).replace("__ADV__", adv);
+        let result = {
+            let (Some(servo), Some(view)) = (self.servo.as_ref(), self.focused_view()) else {
+                return;
             };
-            *slot2.borrow_mut() = Some(s);
-        });
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(1500) && slot.borrow().is_none() {
-            servo.spin_event_loop();
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        let count = slot
-            .borrow()
-            .clone()
-            .and_then(|s| s.parse::<usize>().ok())
+            let out = eval_js(&view.webview, servo, &script, 2000);
+            let parsed: Value = out
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let count = parsed.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let spin_start = Instant::now();
+            while spin_start.elapsed() < Duration::from_millis(180) {
+                servo.spin_event_loop();
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let scroll_y = eval_js(
+                &view.webview,
+                servo,
+                "String(Math.round(window.scrollY))",
+                800,
+            )
+            .and_then(|s| s.trim().parse::<i64>().ok())
             .unwrap_or(0);
+            (count, index, scroll_y)
+        };
+        let (count, index, scroll_y) = result;
         self.session.find_open = true;
         self.find_last = Some((query.to_string(), count));
-        log(&format!("find query={query:?} matches={count}"));
+        log(&format!(
+            "find query={query:?} count={count} index={index} scrollY={scroll_y}"
+        ));
         self.refresh_title();
     }
 
@@ -1116,7 +1292,12 @@ impl App {
                         self.mode = InputMode::Find(q);
                         self.refresh_title();
                         if !query.is_empty() {
-                            self.run_find(&query);
+                            let advance = self
+                                .find_last
+                                .as_ref()
+                                .map(|(last, _)| last == &query)
+                                .unwrap_or(false);
+                            self.run_find(&query, advance);
                         }
                         return;
                     }
@@ -1193,17 +1374,85 @@ impl App {
         }
     }
 
-    fn draw_top_bar(&self, context: &HeadlessTileContext) {
-        let _ = context.make_current();
-        let gl = context.gleam_gl_api();
-        let fb = context.current_framebuffer().unwrap_or(0);
-        gl.bind_framebuffer(gl::FRAMEBUFFER, fb);
-        gl.enable(gl::SCISSOR_TEST);
-        gl.scissor(0, HEIGHT as i32 - 4, WIDTH as i32, 4);
-        let (r, g, b, a) = self.mode_color();
-        gl.clear_color(r, g, b, a);
-        gl.clear(gl::COLOR_BUFFER_BIT);
-        gl.disable(gl::SCISSOR_TEST);
+    fn readback_composite(&mut self) {
+        let layout = self.session.layout();
+        let mut buf = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        for px in buf.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut composited = 0usize;
+        for (pane, rect) in &layout {
+            let Some(view) = self.views.iter().find(|v| v.pane == *pane) else {
+                continue;
+            };
+            let w = rect.w.round().max(1.0) as i32;
+            let h = rect.h.round().max(1.0) as i32;
+            let x0 = rect.x.round() as i32;
+            let y0 = rect.y.round() as i32;
+            let _ = view.context.make_current();
+            let Some(img) = view.context.read_to_image(DeviceIntRect::new(
+                DeviceIntPoint::zero(),
+                DeviceIntPoint::new(w, h),
+            )) else {
+                continue;
+            };
+            composited += 1;
+            let raw = img.as_raw();
+            let sw = w as usize;
+            let sh = h as usize;
+            for row in 0..sh {
+                let dy = y0 + row as i32;
+                if dy < 0 || dy >= HEIGHT as i32 {
+                    continue;
+                }
+                let src_start = row * sw * 4;
+                if src_start + sw * 4 > raw.len() {
+                    break;
+                }
+                let dx0 = x0.max(0);
+                let dx1 = (x0 + sw as i32).min(WIDTH as i32);
+                let copy_len = ((dx1 - dx0) * 4) as usize;
+                if copy_len == 0 {
+                    continue;
+                }
+                let src_off = ((dx0 - x0) * 4) as usize;
+                let dst_off = ((dy as usize) * WIDTH as usize + dx0 as usize) * 4;
+                buf[dst_off..dst_off + copy_len]
+                    .copy_from_slice(&raw[src_start + src_off..src_start + src_off + copy_len]);
+            }
+        }
+        let mut non_blank = 0usize;
+        let mut red = 0usize;
+        let mut blue = 0usize;
+        for px in buf.chunks_exact(4) {
+            let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+            if a > 0 && (r > 0 || g > 0 || b > 0) {
+                non_blank += 1;
+            }
+            if r > 180 && g < 80 && b < 80 {
+                red += 1;
+            }
+            if b > 180 && r < 80 && g < 80 {
+                blue += 1;
+            }
+        }
+        self.last_readback = Some((buf.len() / 4, non_blank, red));
+        self.last_blue = blue;
+        self.readback_count += 1;
+        let sig = (self.views.len(), composited, red > 0, blue > 0);
+        if self.readback_count <= 3 || self.last_sig != Some(sig) {
+            self.last_sig = Some(sig);
+            log(&format!(
+                "composite views={} panes={} composited={} pixels={} non_blank={} red={} blue={}",
+                self.views.len(),
+                layout.len(),
+                composited,
+                buf.len() / 4,
+                non_blank,
+                red,
+                blue
+            ));
+        }
     }
 
     fn drain_events(&mut self, event_loop: &ActiveEventLoop) {
@@ -1277,23 +1526,24 @@ impl App {
     }
 
     fn step(&mut self) {
-        let (Some(servo), Some(webview), Some(context), Some(delegate)) = (
-            self.servo.as_ref(),
-            self.webview.as_ref(),
-            self.context.as_ref(),
-            self.delegate.as_ref(),
-        ) else {
+        let Some(servo) = self.servo.take() else {
             return;
         };
+        let focused = self.focused_pane();
+        let bar_color = self.mode_color();
         servo.spin_event_loop();
-        if delegate.dirty.replace(false) {
-            webview.paint();
-            context.present();
-            self.draw_top_bar(context);
+        for view in self.views.iter_mut() {
+            if view.delegate.dirty.replace(false) {
+                view.webview.paint();
+                view.context.present();
+                if view.pane == focused {
+                    draw_top_bar(&view.context, bar_color);
+                }
+            }
         }
-        if let Some(pane) = self.pane {
-            if let Some(fence) = self.session.present(pane) {
-                let gl = context.gleam_gl_api();
+        for view in self.views.iter() {
+            if let Some(fence) = self.session.present(view.pane) {
+                let gl = view.context.gleam_gl_api();
                 let sync = gl.fence_sync(gl::SYNC_GPU_COMMANDS_COMPLETE, 0);
                 gl.flush();
                 let status = gl.client_wait_sync(sync, 0, gl::TIMEOUT_IGNORED);
@@ -1306,47 +1556,24 @@ impl App {
                 }
             }
         }
-        if let Some(page_title) = webview.page_title() {
-            if matches!(self.mode, InputMode::Normal) && !page_title.is_empty() {
-                let expected = format!("{page_title} — shell-launch");
-                if let Some(w) = &self.window {
-                    if w.title() != expected {
-                        w.set_title(&expected);
+        if matches!(self.mode, InputMode::Normal) {
+            if let Some(view) = self.views.iter().find(|v| v.pane == focused) {
+                if let Some(page_title) = view.webview.page_title() {
+                    if !page_title.is_empty() {
+                        let expected = format!("{page_title} — shell-launch");
+                        if let Some(w) = &self.window {
+                            if w.title() != expected {
+                                w.set_title(&expected);
+                            }
+                        }
                     }
                 }
             }
         }
         if self.frames % 10 == 0 || self.should_finish() {
-            let _ = context.make_current();
-            let rect = DeviceIntRect::new(
-                DeviceIntPoint::zero(),
-                DeviceIntPoint::new(WIDTH as i32, HEIGHT as i32),
-            );
-            if let Some(img) = context.read_to_image(rect) {
-                let raw = img.as_raw();
-                let mut non_blank = 0usize;
-                let mut red = 0usize;
-                for px in raw.chunks_exact(4) {
-                    let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
-                    if a > 0 && (r > 0 || g > 0 || b > 0) {
-                        non_blank += 1;
-                    }
-                    if r > 180 && g < 80 && b < 80 {
-                        red += 1;
-                    }
-                }
-                self.last_readback = Some((raw.len() / 4, non_blank, red));
-                self.readback_count += 1;
-                if self.readback_count <= 3 {
-                    log(&format!(
-                        "readback pixels={} non_blank={} red={}",
-                        raw.len() / 4,
-                        non_blank,
-                        red
-                    ));
-                }
-            }
+            self.readback_composite();
         }
+        self.servo = Some(servo);
     }
 
     fn finish(&mut self, event_loop: &ActiveEventLoop) {
@@ -1361,14 +1588,12 @@ impl App {
         self.save_workspace();
         let (pixels, non_blank, red) = self.last_readback.unwrap_or((0, 0, 0));
         let title = self
-            .webview
-            .as_ref()
-            .and_then(|w| w.page_title())
+            .focused_view()
+            .and_then(|v| v.webview.page_title())
             .unwrap_or_default();
         let load_status = self
-            .webview
-            .as_ref()
-            .map(|w| format!("{:?}", w.load_status()))
+            .focused_view()
+            .map(|v| format!("{:?}", v.webview.load_status()))
             .unwrap_or_default();
         let complete = self.load_complete();
         if self.auto_exit() && self.exit_code == 0 && (non_blank == 0 || !complete) {
@@ -1380,16 +1605,18 @@ impl App {
             .map(|(q, c)| format!("{q}={c}"))
             .unwrap_or_default();
         log(&format!(
-            "frames={} fences_ok={} gl_fences_ok={} panes={} focused={} active_surfaces={} pixels={} non_blank={} red={} complete={} title={:?} load_status={:?} url={} find={} handoff={} exit={}",
+            "frames={} fences_ok={} gl_fences_ok={} panes={} views={} focused={} active_surfaces={} pixels={} non_blank={} red={} blue={} complete={} title={:?} load_status={:?} url={} find={} handoff={} exit={}",
             self.frames,
             self.fences_ok,
             self.gl_fences_ok,
             self.session.panes.len(),
+            self.views.len(),
             self.session.delegate.tiling().focused.0,
             self.session.compositor.active_count(),
             pixels,
             non_blank,
             red,
+            self.last_blue,
             complete,
             title,
             load_status,
@@ -1454,6 +1681,7 @@ impl ApplicationHandler for App {
             } => self.on_key(logical_key, repeat),
             WindowEvent::Resized(size) => {
                 self.session.window = Rect::new(0.0, 0.0, size.width as f64, size.height as f64);
+                self.sync_views();
             }
             WindowEvent::RedrawRequested => {
                 self.frames += 1;

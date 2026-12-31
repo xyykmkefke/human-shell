@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# shell-launch 回归（WSL2 Xvfb + xdotool）：地址栏 / 页内查找 / 命令面板 / 平铺键位 / 工作区持久化 / 可选 Handoff Dock。
+# shell-launch 回归（WSL2 Xvfb + xdotool）：地址栏 / 页内查找滚动高亮 / 命令面板 / 平铺键位 /
+# 每窗格独立 WebView 多窗格合成（红/蓝两页分屏）/ 工作区持久化 / 可选 Handoff Dock。
 #
 # 用法：
 #   ./regression.sh
@@ -30,8 +31,21 @@ fi
 
 PAGE_DIR="$(mktemp -d)"
 cat > "$PAGE_DIR/index.html" <<'HTML'
-<!doctype html><html><head><title>Shell Launch Regression</title></head>
-<body><h1>shell-launch 回归页</h1><p>find-target here</p></body></html>
+<!doctype html><html><head><title>Shell Launch Regression</title>
+<style>body{margin:0}div{height:1200px}p{margin:20px}</style></head>
+<body>
+<div><p>first needle-item here</p></div>
+<div><p>second needle-item here</p></div>
+<div><p>third needle-item here</p></div>
+</body></html>
+HTML
+cat > "$PAGE_DIR/red.html" <<'HTML'
+<!doctype html><html><head><title>Red Pane</title></head>
+<body style="margin:0;background:#ff0000"><h1 style="color:#ffffff">RED</h1></body></html>
+HTML
+cat > "$PAGE_DIR/blue.html" <<'HTML'
+<!doctype html><html><head><title>Blue Pane</title></head>
+<body style="margin:0;background:#0000ff"><h1 style="color:#ffffff">BLUE</h1></body></html>
 HTML
 
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$PAGE_DIR" >/dev/null 2>&1 &
@@ -48,7 +62,7 @@ export DISPLAY="$DISPLAY_NUM"
 unset WAYLAND_DISPLAY
 
 rm -f "$WS" "$LOG" "$LOG2"
-ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 14 --workspace "$WS")
+ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 16 --workspace "$WS")
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then
   ARGS+=(--mcp "$SHELL_LAUNCH_MCP" --bridge "${SHELL_LAUNCH_BRIDGE:-/root/g3/bin/servo-bridge}" --spool "${SHELL_LAUNCH_SPOOL:-/tmp/shell-launch-spool}")
 fi
@@ -74,29 +88,51 @@ fi
 xdotool windowfocus --sync "$WID" 2>/dev/null || true
 sleep 0.8
 
-# M2: 页内查找
+# M2: 页内查找（3 处命中；Enter 滚动到第 1 处，再 Enter 到第 2 处并滚动）
 xdotool key ctrl+f
 sleep 0.2
-xdotool type --delay 30 "find-target"
+xdotool type --delay 30 "needle-item"
 sleep 0.2
 xdotool key Return
 sleep 0.6
+xdotool key Return
+sleep 0.8
+xdotool key Escape
+sleep 0.2
 
-# M2: 命令面板 → Split Horizontal
+# M2: 命令面板 → Split Horizontal（2 窗格，新窗格获得焦点）
 xdotool key ctrl+shift+p
 sleep 0.3
 xdotool type --delay 30 "split"
 sleep 0.2
 xdotool key Return
-sleep 0.4
+sleep 0.8
 
-# M3: 平铺键位
-xdotool key ctrl+shift+v
+# 右窗格导航到蓝色页
+xdotool key ctrl+l
+sleep 0.2
+xdotool type --delay 20 "127.0.0.1:$PORT/blue.html"
+sleep 0.2
+xdotool key Return
+sleep 1.2
+
+# 聚焦左窗格并导航到红色页 → 两窗格同时可见（红/蓝合成）
+xdotool key alt+h
 sleep 0.3
+xdotool key ctrl+l
+sleep 0.2
+xdotool type --delay 20 "127.0.0.1:$PORT/red.html"
+sleep 0.2
+xdotool key Return
+sleep 1.6
+
+# M3: 平铺键位（split-v → 3 窗格，聚焦左，关闭 → 2 窗格）
+xdotool key ctrl+shift+v
+sleep 0.5
 xdotool key alt+h
 sleep 0.3
 xdotool key ctrl+shift+w
-sleep 0.3
+sleep 0.5
 
 # M2: 地址栏导航（无 scheme 的本地地址 → http://）
 xdotool key ctrl+l
@@ -104,12 +140,12 @@ sleep 0.2
 xdotool type --delay 20 "127.0.0.1:$PORT/index.html"
 sleep 0.2
 xdotool key Return
-sleep 1.0
+sleep 1.2
 
 wait "$APP_PID"
 APP_EXIT=$?
 
-# M3: 用同一 workspace 重启，检查恢复
+# M3: 用同一 workspace 重启，检查恢复（2 窗格 → 2 个 WebView）
 "$BIN" about:blank --frames 5 --seconds 2 --workspace "$WS" > "$LOG2" 2>&1
 RESTORE_EXIT=$?
 
@@ -125,6 +161,14 @@ check() {
     FAIL=1
   fi
 }
+check_re() {
+  if grep -qE "$1" "$LOG"; then
+    echo "PASS(re): $1"
+  else
+    echo "FAIL(re): $1"
+    FAIL=1
+  fi
+}
 check2() {
   if grep -qF "$1" "$LOG2"; then
     echo "PASS(restore): $1"
@@ -135,18 +179,28 @@ check2() {
 }
 
 check "address open"
-check 'find query="find-target" matches=1'
+check 'find query="needle-item" count=3 index=0'
+check 'find query="needle-item" count=3 index=1'
+check_re 'find query="needle-item" count=3 index=1 scrollY=[1-9][0-9]*'
+check "find cancel"
 check "palette open"
 check "palette exec cmd:split-h"
+check "view created pane=2"
 check "key Ctrl+Shift+V -> SplitVertical ok=true"
+check "view created pane=3"
 check "key Alt+H -> FocusLeft ok=true"
-check "key Ctrl+Shift+W -> ClosePane ok=true"
+check_re 'key Ctrl\+Shift\+W -> ClosePane ok=true panes=2'
+check "navigate url=http://127.0.0.1:$PORT/blue.html"
+check "navigate url=http://127.0.0.1:$PORT/red.html"
+check_re 'composite views=2 panes=2 composited=2 pixels=480000 non_blank=[1-9][0-9]* red=[1-9][0-9]* blue=[1-9][0-9]*'
 check "navigate url=http://127.0.0.1:$PORT/index.html"
 check "workspace saved"
-check "[shell-launch] frames="
+check_re '^\[shell-launch\] frames=[0-9]+ fences_ok=[0-9]+ gl_fences_ok=[0-9]+ panes=2 views=2 focused=[0-9]+ active_surfaces=2 pixels=480000 non_blank=[1-9][0-9]* red=[0-9]+ blue=[0-9]+ complete=true .* find=needle-item=3 .* exit=0$'
 check "fences_ok="
 
 check2 "workspace restored"
+check2 "view created pane=2"
+check2 "composite views=2 panes=2 composited=2"
 check2 "[shell-launch] frames="
 
 SAVED="$(grep -o 'workspace saved path=[^ ]* panes=[0-9]* focused=[0-9]*' "$LOG" | head -1)"

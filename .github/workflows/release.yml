@@ -76,6 +76,10 @@ jobs:
       - name: clone servo v0.9.0 + servo-core fork patches (incl. 0004/0005/0006)
         run: |
           set -e
+          # 必须克隆在 human-shell 工作区之外：嵌套在工作区内时 cargo 会把 servo 的 path 依赖当作本仓 workspace 成员，
+          # 继承 human-shell 根 manifest 的 [workspace.package]（无 rust-version）导致 manifest 解析失败
+          mkdir -p "$RUNNER_TEMP/servo-build"
+          cd "$RUNNER_TEMP/servo-build"
           git clone --depth 1 --branch main https://github.com/xyykmkefke/servo-core.git servo-core-src
           git clone --depth 1 --branch v0.9.0 https://github.com/servo/servo.git servo
           cd servo
@@ -100,7 +104,7 @@ jobs:
         run: |
           set -e
           cargo build --release -j 4 --manifest-path tools/shell-launch/Cargo.toml \
-            --config "patch.crates-io.servo.path='$GITHUB_WORKSPACE/servo/components/servo'"
+            --config "patch.crates-io.servo.path='$RUNNER_TEMP/servo-build/servo/components/servo'"
           ls -la tools/shell-launch/target/release/shell-launch
 
       - name: package (linux)

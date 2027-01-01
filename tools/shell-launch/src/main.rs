@@ -2343,6 +2343,7 @@ struct App {
     bookmarks_path: Option<String>,
     tabs_path: Option<String>,
     tabs: Vec<TabState>,
+    closed_tabs: Vec<TabState>,
     tabs_restored: Vec<TabState>,
     tabs_restored_active: usize,
     active_tab: usize,
@@ -2508,6 +2509,7 @@ impl App {
             bookmarks_path,
             tabs_path,
             tabs: Vec::new(),
+            closed_tabs: Vec::new(),
             tabs_restored: Vec::new(),
             tabs_restored_active: 0,
             active_tab: 0,
@@ -3051,7 +3053,7 @@ impl App {
         }
     }
 
-    fn run_find(&mut self, query: &str, advance: bool) {
+    fn run_find(&mut self, query: &str, dir: i32) {
         const FIND_JS: &str = r#"(() => {
   const q = __Q__;
   const adv = __ADV__;
@@ -3068,7 +3070,9 @@ impl App {
   const st = w.__shellFind;
   if (!q) { restore(); return JSON.stringify({ count: 0, index: 0 }); }
   restore();
-  if (adv && st.count > 0) { st.idx = (st.idx + 1) % st.count; } else { st.idx = 0; }
+  if (adv === 'next' && st.count > 0) { st.idx = (st.idx + 1) % st.count; }
+  else if (adv === 'prev' && st.count > 0) { st.idx = (st.idx + st.count - 1) % st.count; }
+  else { st.idx = 0; }
   const root = document.body || document.documentElement;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
   const nodes = [];
@@ -3109,8 +3113,14 @@ impl App {
   return JSON.stringify({ count: count, index: st.idx });
 })()"#;
         let q_json = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
-        let adv = if advance { "true" } else { "false" };
-        let script = FIND_JS.replace("__Q__", &q_json).replace("__ADV__", adv);
+        let adv = match dir {
+            d if d > 0 => "next",
+            d if d < 0 => "prev",
+            _ => "first",
+        };
+        let script = FIND_JS
+            .replace("__Q__", &q_json)
+            .replace("__ADV__", &format!("'{adv}'"));
         let result = {
             let (Some(servo), Some(view)) = (self.servo.as_ref(), self.focused_view()) else {
                 return;
@@ -3169,7 +3179,7 @@ impl App {
             _ => None,
         };
         log(&format!(
-            "find query={query:?} count={count} index={index} scrollY={scroll_y} rect=({rx:.0},{ry:.0},{rw:.0},{rh:.0})"
+            "find query={query:?} count={count} index={index} scrollY={scroll_y} rect=({rx:.0},{ry:.0},{rw:.0},{rh:.0}) dir={adv}"
         ));
         self.refresh_title();
     }
@@ -3647,6 +3657,10 @@ impl App {
         }
         self.save_current_tab();
         let removed = self.tabs.remove(self.active_tab);
+        self.closed_tabs.push(removed.clone());
+        if self.closed_tabs.len() > 16 {
+            self.closed_tabs.remove(0);
+        }
         let next = self.active_tab.min(self.tabs.len() - 1);
         self.load_tab(next, "close");
         log(&format!(
@@ -3654,6 +3668,22 @@ impl App {
             removed.title,
             self.tabs.len()
         ));
+    }
+
+    fn reopen_tab(&mut self) {
+        let Some(tab) = self.closed_tabs.pop() else {
+            log("tab reopen ignored none");
+            return;
+        };
+        if self.tabs.is_empty() {
+            log("tab reopen ignored no-tabs");
+            return;
+        }
+        self.save_current_tab();
+        self.tabs.push(tab);
+        let idx = self.tabs.len() - 1;
+        self.load_tab(idx, "reopen");
+        log(&format!("tab reopen count={}", self.tabs.len()));
     }
 
     fn open_history(&mut self) {
@@ -4042,6 +4072,10 @@ impl App {
                     }
                     "Ctrl+T" => {
                         self.new_tab();
+                        return;
+                    }
+                    "Ctrl+Shift+T" => {
+                        self.reopen_tab();
                         return;
                     }
                     "Ctrl+Tab" => {
@@ -5605,12 +5639,19 @@ impl App {
                         self.mode = InputMode::Find(q);
                         self.refresh_title();
                         if !query.is_empty() {
-                            let advance = self
+                            let same = self
                                 .find_last
                                 .as_ref()
                                 .map(|(last, _)| last == &query)
                                 .unwrap_or(false);
-                            self.run_find(&query, advance);
+                            let dir = if !same {
+                                0
+                            } else if self.modifiers.shift_key() {
+                                -1
+                            } else {
+                                1
+                            };
+                            self.run_find(&query, dir);
                         }
                         return;
                     }

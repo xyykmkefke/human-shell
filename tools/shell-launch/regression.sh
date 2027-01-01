@@ -89,7 +89,7 @@ unset WAYLAND_DISPLAY
 
 echo "upload-payload" > /tmp/shell-launch-regression-upload.txt
 rm -f "$WS" "$WS.history.json" "$WS.bookmarks.json" "$WS.tabs.json" /tmp/report.txt "$LOG" "$LOG2" "$LOG3"
-ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 96 --workspace "$WS")
+ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 104 --workspace "$WS")
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then
   ARGS+=(--mcp "$SHELL_LAUNCH_MCP" --bridge "${SHELL_LAUNCH_BRIDGE:-/root/g3/bin/servo-bridge}" --spool "${SHELL_LAUNCH_SPOOL:-/tmp/shell-launch-spool}")
 fi
@@ -188,6 +188,8 @@ xdotool key Return
 sleep 0.7
 xdotool key Return
 sleep 0.8
+xdotool key shift+Return
+sleep 0.7
 xdotool key Escape
 sleep 0.2
 
@@ -395,6 +397,12 @@ sleep 1.5
 xdotool key ctrl+w
 sleep 1.5
 
+# 重开刚关闭的标签（Ctrl+Shift+T → Blue Pane）后再关闭
+xdotool key ctrl+shift+t
+sleep 1.3
+xdotool key ctrl+w
+sleep 1.3
+
 # 书签改名（Ctrl+B → F2 → 键入 x → Enter）与删除（Delete）→ Esc
 xdotool key ctrl+b
 sleep 0.5
@@ -541,7 +549,8 @@ fi
 check_re 'address select url=http://127\.0\.0\.1:[0-9]+/red\.html source=history index=0'
 check 'find query="needle-item" count=3 index=0'
 check 'find query="needle-item" count=3 index=1'
-check_re 'find query="needle-item" count=3 index=1 scrollY=[1-9][0-9]* rect=\([0-9]+,[0-9]+,[1-9][0-9]*,[1-9][0-9]*\)'
+check_re 'find query="needle-item" count=3 index=1 scrollY=[1-9][0-9]* rect=\([0-9]+,[0-9]+,[1-9][0-9]*,[1-9][0-9]*\) dir=next'
+check_re 'find query="needle-item" count=3 index=0 scrollY=0 rect=\([0-9]+,[0-9]+,[1-9][0-9]*,[1-9][0-9]*\) dir=prev'
 check "find cancel"
 check_re 'presenter resized physical=1000x700 canvas=1000x700'
 check "view resized pane=1 size=1000x700"
@@ -600,6 +609,9 @@ check 'tab title index=2/2 title="Blue Pane"'
 check_re 'tab switch index=1/2 title="Red Pane" focused=1 urls=\["http://127.0.0.1:[0-9]+/red.html", "http://127.0.0.1:[0-9]+/blue.html"\]'
 check_re 'tab switch index=2/2 title="Blue Pane" focused=1 urls=\["http://127.0.0.1:[0-9]+/blue.html", "about:blank"\]'
 check 'tab closed title="Blue Pane" remaining=1'
+check_re 'tab reopen index=2/2 title="Blue Pane"'
+check 'tab reopen count=2'
+check_re 'tab closed title="Blue Pane" remaining=1'
 check_re 'tab close index=1/1 title="Red Pane" focused=1'
 check 'history saved path='
 check 'bookmarks saved path='

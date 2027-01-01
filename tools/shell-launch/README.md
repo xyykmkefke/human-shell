@@ -37,14 +37,15 @@ shell-launch [url] [OPTIONS]
 | 键 | 作用 |
 | --- | --- |
 | `Ctrl+L` | 地址栏（无 scheme 的 localhost/127.0.0.1 补 `http://`，其余补 `https://`；`about:`/`data:`/`file:` 原样保留）；输入时按 `↑`/`↓` 在建议中循环选择（`about:`/`file:`/`data:` 查询置顶一条 `[typed] 直接打开`），Enter 打开选中项（未选中时按原样提交 URL） |
-| `Ctrl+F` | 页内查找（DOM `<mark>` 高亮 + `scrollIntoView`，Enter 下一个） |
+| `Ctrl+F` | 页内查找（DOM `<mark>` 高亮 + `scrollIntoView`，Enter 下一个命中 / `Shift+Enter` 上一个命中，日志 `find query=… count=… index=… scrollY=… rect=(…) dir=next\|prev\|first`） |
 | `Ctrl+Shift+P` | 命令面板（21 命令：平铺/查找/历史/书签/标签页/图谱/缩放/退出/页面缩放/另存页面等） |
 | `Ctrl+H` | 历史面板（倒序、最多 8 条、大小写不敏感匹配 url/title；`Delete` 删除选中项并立即写盘，`history remove url=… count=…`） |
 | `Ctrl+B` | 书签面板（Enter 打开，Esc 取消；`Delete` 删除选中项，`F2` 改名后 Enter 提交 / Esc 取消，均立即写盘） |
 | `Ctrl+D` | 切换当前页书签 |
 | `Ctrl+T` | 新标签页（新建一组窗格 URL 快照） |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 下一个 / 上一个标签页 |
-| `Ctrl+W` | 关闭当前标签页（仅剩一个时忽略） |
+| `Ctrl+W` | 关闭当前标签页（仅剩一个时忽略；关掉的标签进 `closed_tabs` 栈，最多 16 个） |
+| `Ctrl+Shift+T` | 重开最近关闭的标签页（`tab reopen index=…/… title=…`、`tab reopen count=N`，栈空记 `tab reopen ignored none`） |
 | `Ctrl+G` | browse-graph 图谱搜索面板（Enter 搜索 → Enter 打开命中） |
 | `Alt+Left` / `Alt+Right` / `Ctrl+R` | 后退 / 前进 / 重载 |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 当前焦点窗格页面缩放（×1.1 / ÷1.1 / 复位 1.0，范围 0.5–2.5）；随工作区持久化，重启恢复 |
@@ -145,7 +146,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shell-launch\build-win
 - `human-shell-x86_64-unknown-linux-gnu.tar.gz`（Linux `shell-launch`，基于 servo-core fork 补丁链）
 - `SHA256SUMS.txt`（`sha256sum` 全部资产）
 
-Windows 的 `shell-launch.exe` 因需本地 fork 构建环境，体积约 180MB，历史上由本机构建后经 GitHub API 补传到 Release（见 `CHANGELOG.md`）。
+Windows 的 `shell-launch.exe` 因需本地 fork 构建环境（fork + 预编译 mozjs `MOZJS_ARCHIVE`，`release.yml` 不构建它），体积约 180MB，由本机构建后用 [`upload-release-exe.sh`](upload-release-exe.sh) 补传到 Release（替换同名资产并打印 asset id / digest）：
+
+```bash
+tools/shell-launch/upload-release-exe.sh v1.3.7 D:/capy-build/servo-target/debug/shell-launch.exe
+# 受限网络可加 API_IP=140.82.112.6 UPLOAD_IP=20.205.243.161；token 缺省取 `gh auth token`
+```
 
 ## 测试
 
@@ -153,7 +159,7 @@ Windows 的 `shell-launch.exe` 因需本地 fork 构建环境，体积约 180MB�
 # 单元测试（7 个：select 扁平化/颜色十六进制、历史与书签过滤、地址栏建议优先级与去重、地址栏 about:/file: typed 建议、URL 规范化（含 about:/file:）、IME 状态机、Spool Envelope+CRC+规范 JSON）
 cargo test --offline --bin shell-launch
 
-# WSL2 Xvfb 回归（约 110s；需要 xvfb、xdotool、xdpyinfo、curl、python3；主运行 --seconds 96）
+# WSL2 Xvfb 回归（约 120s；需要 xvfb、xdotool、xdpyinfo、curl、python3；主运行 --seconds 104）
 SHELL_LAUNCH_BIN=/root/g0c/target-linux/debug/shell-launch ./regression.sh
 # 追加 MCP Handoff Dock 断言
 SHELL_LAUNCH_BIN=… SHELL_LAUNCH_MCP=/root/g3/bin/browserd-mcp SHELL_LAUNCH_BRIDGE=/root/g3/bin/servo-bridge ./regression.sh
@@ -166,7 +172,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shell-launch\win-input
 `win-input-test.ps1` 的确定性加固：窗口置顶并固定几何（物理像素 800×600 @ 40,40）；每个输入步骤前 `EnsureFocus` 校验 `GetForegroundWindow()` 是否就是被测窗口（不是就 `FocusWindow` 拉回前台，5 次仍失败则 `ABORT` 退出码 2，绝不把按键/鼠标事件发给别的窗口）；地址栏键入前切 en-US 键盘布局（`LoadKeyboardLayout('00000409')` + `WM_INPUTLANGCHANGEREQUEST`）并 `ImmAssociateContext($h, 0)` 解除中文 IME 关联；结束时对日志断言关键步骤（`ime control`/`clipboard`/`context menu open`/`address submit`/`select submit`/`color picker submit`/`file picker submit`/`dialog open`/`tooltip show`/`bookmarks open`/`history open`/`tab new`/`tab switch`/`tab closed` 等），缺失返回 1。窗口发现用 `EnumWindows`（PID + 可见 + 尺寸 ≥200×150 + class 不含 `Event Target`）而不是 `Process.MainWindowHandle`（后者会取到 winit 的隐藏事件目标窗口 15×15）。运行期间请保持桌面可交互、不要切走窗口/锁屏；`ABORT` 时会打印当前前台窗口 class/title 与 `app_exited`。
 ```
 
-回归脚本覆盖：上屏/缩放重排/历史/查找高亮/多窗格合成/命令面板/平铺/工作区/交互空闲 `Ctrl+Q`、IME 与右键菜单/剪贴板/链接、embedder controls（select/color/file/alert/confirm/prompt/tooltip）、历史与书签面板（含 `bookmark rename open/rename/remove`、`history remove`）、标签页新建/切换/关闭与持久化（`tabs saved path=`、重启 `tabs restored path=`）、页面缩放（`zoom factor=1.10/0.91/1.00`）、另存页面（`page saved path=… bytes=…`，并校验落盘 HTML 里 `href="http://127.0.0.1:PORT/red.html"` 已绝对化且 `data:` 图片保持不变）、下载（点击 `<a download>` → `download saved path=… bytes=16 name="report.txt" mime="text/plain" pane=1` 且落盘内容为 `download-payload`）、地址栏自动补全（`address select url=…/red.html source=history index=0`）、退出前再按 `Ctrl+=` 让焦点窗格停在 1.10，重启后断言 `zoom restored factor=1.10 pane=1` 且工作区 JSON 含 `"zoom":1.1`、可选图谱 Spool→ingest→search→open 闭环（含 `bg-cli stats` 与 `bg-cli search --json`）。
+回归脚本覆盖：上屏/缩放重排/历史/查找高亮（`Enter` → `dir=next`、`Shift+Enter` → `dir=prev` 回到 `index=0`）/多窗格合成/命令面板/平铺/工作区/交互空闲 `Ctrl+Q`、IME 与右键菜单/剪贴板/链接、embedder controls（select/color/file/alert/confirm/prompt/tooltip）、历史与书签面板（含 `bookmark rename open/rename/remove`、`history remove`）、标签页新建/切换/关闭/重开（`tab reopen index=2/2 title="Blue Pane"`、`tab reopen count=2`）与持久化（`tabs saved path=`、重启 `tabs restored path=`）、页面缩放（`zoom factor=1.10/0.91/1.00`）、另存页面（`page saved path=… bytes=…`，并校验落盘 HTML 里 `href="http://127.0.0.1:PORT/red.html"` 已绝对化且 `data:` 图片保持不变）、下载（点击 `<a download>` → `download saved path=… bytes=16 name="report.txt" mime="text/plain" pane=1` 且落盘内容为 `download-payload`）、地址栏自动补全（`address select url=…/red.html source=history index=0`）、退出前再按 `Ctrl+=` 让焦点窗格停在 1.10，重启后断言 `zoom restored factor=1.10 pane=1` 且工作区 JSON 含 `"zoom":1.1`、可选图谱 Spool→ingest→search→open 闭环（含 `bg-cli stats` 与 `bg-cli search --json`）。
 
 ## 已知限制
 

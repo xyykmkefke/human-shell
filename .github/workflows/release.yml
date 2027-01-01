@@ -99,6 +99,7 @@ jobs:
           git apply ../servo-core-src/fork/0008-gate3-script-gc-live-heap-threshold.patch
           git apply ../servo-core-src/fork/0009-gate3-window-management-reject-outside-web-app.patch
           git apply ../servo-core-src/fork/0010-gate3-beacon-keepalive-record-sync.patch
+          git apply ../servo-core-src/fork/0011-gate3-get-installed-related-apps.patch
           git log --oneline -7
 
       - name: cargo build shell-launch --release (Linux)

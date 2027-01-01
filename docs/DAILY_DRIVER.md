@@ -404,12 +404,14 @@ frames=1035 … title="Red Page" url=http://127.0.0.1:8789/red.html present=253 
 - 结尾日志断言 20 项（`ime control`、`ime cursor`、`clipboard set/get`、`context menu open`、`page title="Red Pane"`、`address submit`、`select submit`、`color picker submit`、`file picker submit`、`dialog open`×3、`tooltip show`、`bookmarks open`、`history open`、`tab new/switch/closed`、`page title="Blue Pane"`），缺失 `ASSERT_FAIL missing: …` 退出 1，全部通过 `ASSERT_OK checks=20` 退出 0。
 - **窗口发现修正**：实跑发现 `Process.MainWindowHandle` 会取到 winit 的隐藏事件目标窗口（class `Winit Thread Event Target`，RECT 0,0,15,15），`SetWindowPos`/`SetForegroundWindow` 和输入全作用在这个空窗口上（应用日志停在页面加载后的 5 帧）；新增 `Native.FindAppWindow(pid)`（`EnumWindows` + PID + `IsWindowVisible` + 尺寸 ≥200×150 + class 不含 `Event Target`），`AbortRun` 打印前台窗口 class/title 与 `app_exited`。
 - **实跑结果**：一次全流程跑完（19 个 STEP 全执行，`frames=729 … exit=0`，`ASSERT_FAIL missing: navigate red, navigate blue`——断言字符串误写为 WSL 回归页的 `Red Pane`/`Blue Pane`，win-input 页面实际是 `Red Page`/`Blue Page`，已修正）；另一次跑到 tabs 步骤时应用被关闭，`EnsureFocus` 在 `ctrl+q` 步骤检测到前台已变成 `Chrome_WidgetWin_1`（Capy 窗口）且 `app_exited=True` → `ABORT focus lost at step: ctrl+q` 退出 2，没有把 Ctrl+Q 发给其他窗口（守卫按设计生效）。因桌面活动干扰，尚未取得干净的 `ASSERT_OK checks=20` 记录。
+- **干净实跑（2027-01-01，自主推进）**：修正断言后一次跑完：**`ASSERT_OK checks=20`、`PS_EXIT=0`**（`frames=757 … exit=0`，输出 `C:/tmp/win-input-out9.txt`）。
 
 ### 4.10.4 fork `0009` / `0010` + #1 可执行清单（item 4）
 
 - **`0009` Additional Windowing Controls**：`Window.webidl` 新增 `Promise<undefined> maximize(); minimize(); restore(); setResizable(boolean resizable);`；`Bindings.conf` 的 `Window.realm` 列表登记 4 个方法（生成代码需要 `realm: &mut CurrentRealm` 参数）；`window.rs` 新增 `reject_windowing_control`（`Promise::new_in_realm` + `reject_error(Error::InvalidState(None))`，Servo 无已安装 web app 作用域，按规范一律拒绝）。`window-management/additional-windowing-controls.tentative.https.html` **5/5 子测试通过**，`window-management/` **5/5 as expected**（原 4/5）。
 - **`0010` Beacon keep-alive 配额累计**：`CoreResourceManager::fetch` 在 `spawn_task` 之前同步登记 `InFlightKeepAliveRecord`（`request.keep_alive && request.is_subresource_request()`，`res_init_.is_none()`），`fetch/methods.rs` 只保留 fetch 结束时的移除；修复 `sendBeacon()` 连续同步调用时后一条看不到前一条在途记录的竞态。`beacon/beacon-basic.https.window.html` **25/25 子测试通过**，`beacon/` **17/17 as expected**（原 16/17）。
 - **`wpt-actionable.md`**：把 #1 拆成「判据 / 已落地补丁（0004–0010）/ A 类可 fork 小 bug（P1 `installedapp/*`、`postMessage_CryptoKey_insecure`；P2 trusted-types CSP 等）/ B 类上游大改 / C 类媒体栈不可做 / 执行流程」。
+- **第七轮续**：fork `0011`（Get Installed Related Apps，`Navigator.webidl` + `Bindings.conf` + `navigator.rs`）→ `installedapp/` **2/2 as expected**（原 0/2）；`webmessaging/postMessage_CryptoKey_insecure.sub.html` 复跑 `EXIT=0`；补丁链 16 个；Windows exe 重编含 `0008–0011`（188613632 B，SHA256 `93462d20…7c9d`，asset id `981751821`）替换 `v1.3.4` Release 资产。
 
 ## 5. 风险
 

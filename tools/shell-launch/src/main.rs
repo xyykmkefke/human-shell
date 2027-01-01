@@ -749,7 +749,7 @@ const DOWNLOAD_HOOK_JS: &str = r#"
       const r = await fetch(url, { credentials: 'include' });
       if (!r.ok) throw new Error('http ' + r.status);
       const buf = new Uint8Array(await r.arrayBuffer());
-      if (buf.length > 2 * 1024 * 1024) throw new Error('too large: ' + buf.length);
+      if (buf.length > 16 * 1024 * 1024) throw new Error('too large: ' + buf.length);
       send({ name: name || '', mime: r.headers.get('content-type') || '', url: url, b64: enc(buf) });
     } catch (e) {
       send({ name: name || '', url: url, error: String(e && e.message ? e.message : e) });
@@ -3081,10 +3081,16 @@ impl App {
   let count = 0;
   let target = null;
   let off = 0;
+  const lower = (s) => {
+    const l = s.toLowerCase();
+    return l.length === s.length ? l : s;
+  };
+  const ql = lower(q);
   for (const n of nodes) {
     const t = n.nodeValue || '';
+    const tl = lower(t);
     let i = 0;
-    while ((i = t.indexOf(q, i)) >= 0) {
+    while ((i = tl.indexOf(ql, i)) >= 0) {
       if (count === st.idx) { target = n; off = i; }
       count++;
       i += q.length;

@@ -89,7 +89,7 @@ unset WAYLAND_DISPLAY
 
 echo "upload-payload" > /tmp/shell-launch-regression-upload.txt
 rm -f "$WS" "$WS.history.json" "$WS.bookmarks.json" "$WS.tabs.json" /tmp/report.txt "$LOG" "$LOG2" "$LOG3"
-ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 104 --workspace "$WS")
+ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 112 --workspace "$WS")
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then
   ARGS+=(--mcp "$SHELL_LAUNCH_MCP" --bridge "${SHELL_LAUNCH_BRIDGE:-/root/g3/bin/servo-bridge}" --spool "${SHELL_LAUNCH_SPOOL:-/tmp/shell-launch-spool}")
 fi
@@ -189,6 +189,26 @@ sleep 0.7
 xdotool key Return
 sleep 0.8
 xdotool key shift+Return
+sleep 0.7
+xdotool key Escape
+sleep 0.2
+
+# 大小写不敏感查找：大写查询仍命中 3 处；随后换回小写查询恢复 find_last
+xdotool key ctrl+f
+sleep 0.2
+xdotool type --delay 30 "NEEDLE-ITEM"
+sleep 0.2
+xdotool key Return
+sleep 0.7
+xdotool key Return
+sleep 0.8
+xdotool key Escape
+sleep 0.2
+xdotool key ctrl+f
+sleep 0.2
+xdotool type --delay 30 "needle-item"
+sleep 0.2
+xdotool key Return
 sleep 0.7
 xdotool key Escape
 sleep 0.2
@@ -551,6 +571,8 @@ check 'find query="needle-item" count=3 index=0'
 check 'find query="needle-item" count=3 index=1'
 check_re 'find query="needle-item" count=3 index=1 scrollY=[1-9][0-9]* rect=\([0-9]+,[0-9]+,[1-9][0-9]*,[1-9][0-9]*\) dir=next'
 check_re 'find query="needle-item" count=3 index=0 scrollY=0 rect=\([0-9]+,[0-9]+,[1-9][0-9]*,[1-9][0-9]*\) dir=prev'
+check 'find query="NEEDLE-ITEM" count=3 index=0'
+check_re 'find query="NEEDLE-ITEM" count=3 index=1 scrollY=[1-9][0-9]* rect=\([0-9]+,[0-9]+,[1-9][0-9]*,[1-9][0-9]*\) dir=next'
 check "find cancel"
 check_re 'presenter resized physical=1000x700 canvas=1000x700'
 check "view resized pane=1 size=1000x700"

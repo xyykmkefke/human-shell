@@ -39,8 +39,8 @@ shell-launch [url] [OPTIONS]
 | `Ctrl+L` | 地址栏（无 scheme 的 localhost/127.0.0.1 补 `http://`，其余补 `https://`；`about:`/`data:`/`file:` 原样保留）；输入时按 `↑`/`↓` 在建议中循环选择（`about:`/`file:`/`data:` 查询置顶一条 `[typed] 直接打开`），Enter 打开选中项（未选中时按原样提交 URL） |
 | `Ctrl+F` | 页内查找（DOM `<mark>` 高亮 + `scrollIntoView`，Enter 下一个） |
 | `Ctrl+Shift+P` | 命令面板（21 命令：平铺/查找/历史/书签/标签页/图谱/缩放/退出/页面缩放/另存页面等） |
-| `Ctrl+H` | 历史面板（倒序、最多 8 条、大小写不敏感匹配 url/title） |
-| `Ctrl+B` | 书签面板（Enter 打开，Esc 取消） |
+| `Ctrl+H` | 历史面板（倒序、最多 8 条、大小写不敏感匹配 url/title；`Delete` 删除选中项并立即写盘，`history remove url=… count=…`） |
+| `Ctrl+B` | 书签面板（Enter 打开，Esc 取消；`Delete` 删除选中项，`F2` 改名后 Enter 提交 / Esc 取消，均立即写盘） |
 | `Ctrl+D` | 切换当前页书签 |
 | `Ctrl+T` | 新标签页（新建一组窗格 URL 快照） |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 下一个 / 上一个标签页 |
@@ -49,6 +49,7 @@ shell-launch [url] [OPTIONS]
 | `Alt+Left` / `Alt+Right` / `Ctrl+R` | 后退 / 前进 / 重载 |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 当前焦点窗格页面缩放（×1.1 / ÷1.1 / 复位 1.0，范围 0.5–2.5）；随工作区持久化，重启恢复 |
 | `Ctrl+S` | 另存当前页 HTML 到工作区所在目录（`page-<ms>.html`）；子资源 URL 改写为绝对地址 |
+| 点击 `<a download>` | 下载到工作区所在目录（`download saved path=… bytes=… name="…" mime="…" pane=…`），不导航离开当前页 |
 | `Ctrl+Shift+H/V/W`、`Alt+H/J/K/L`、`Ctrl+Shift+=/-` | 平铺分割 / 关闭 / 焦点 / 缩放比例 |
 | `Ctrl+C/V/X/A` | 页面与自绘输入框的剪贴板操作 |
 | `Ctrl+Q` | 退出（保存状态） |
@@ -60,6 +61,7 @@ shell-launch [url] [OPTIONS]
 - **地址栏自动补全**：`Ctrl+L` 打开地址栏后，输入前缀会从书签（倒序优先）+ 历史（倒序）里匹配 URL/标题，按 URL 去重、跳过 `about:blank`、最多 8 条；`about:` / `file:` / `data:` 开头的查询另外置顶一条 `source=typed` 的「直接打开」建议（`normalize_url` 对 `about:`/`data:`/`file:` 原样保留，`file:/C:/…` 规范成 `file:///C:/…`），`↑`/`↓` 循环选择（选中行高亮，顶栏显示 `ADDR: <query>  (Enter open  Up/Down pick  Esc cancel)`），Enter 打开选中建议（日志 `address select url=… source=history|bookmark|typed index=…`）。没有按 `↑`/`↓` 时 Enter 仍按原样提交（`address submit raw="…"`），行为与旧版一致。
 - **页面缩放**：`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 调原生 `WebView::set_page_zoom`，只作用于焦点窗格，步进 ×1.1，clamp 0.5–2.5，日志 `zoom factor=1.10 pane=1`。缩放值写入 `PaneSession.zoom` 并随 `save_workspace` 持久化到工作区 JSON（`"zoom":1.1`；旧版无该字段的工作区按 1.0 恢复，越界值 clamp 0.5–2.5）；重启恢复时 `create_view` 对非 1.0 的窗格调用 `set_page_zoom` 并记 `zoom restored factor=1.10 pane=1`。命令面板 `cmd:zoom-in` / `cmd:zoom-out` / `cmd:zoom-reset` 等价。
 - **另存页面**：`Ctrl+S`（或 `cmd:save-page`）对焦点窗格执行 `SAVE_PAGE_JS`：克隆 `document.documentElement`，把 `a/area/link[href]`、`img/script/iframe/frame/embed/source/track/video/audio[src]`、`video[poster]`、`form[action]`、`input/button[formaction]`、`object[data]`、`use[href]` 与 `[srcset]` 的相对 URL 按 `document.baseURI || location.href` 解析为绝对地址（`data:`/`blob:`/`javascript:`/`about:`/`mailto:`/`tel:`/`#` 原样保留），返回 `<!DOCTYPE html>` 换行 + `outerHTML`；写到 `--workspace` 所在目录（未传时写到当前目录）的 `page-<毫秒时间戳>.html`，日志 `page saved path=… bytes=…`；页面为空时 `page save skipped empty`，写盘失败 `page save failed …`。只保存 HTML 文本（不抓子资源内容/iframe 内部 DOM，但外链地址已是可直接解析的绝对 URL）。
+- **下载（`<a download>` / `<area download>`）**：Servo 0.9.0 没有下载管线，`shell-launch` 用 `UserContentManager` 给每个 `WebView` 注入 `DOWNLOAD_HOOK_JS`：捕获阶段拦截 `a[download],area[download]` 点击并 `preventDefault()`，页面内 `fetch(href, {credentials:'include'})` 取字节（`data:`/`blob:`/同源/带 CORS 的跨源可用，上限 2 MiB），把 `{name, mime, url, b64}` 通过 `window.alert("\\u0001SLDL:" + JSON)` 回传 embedder（`LaunchDelegate` 识别哨兵后不入对话框队列，而是放进 `PaneControls.downloads`，`poll_controls` 落盘后 `dismiss()`）。落盘目录同另存页面（`--workspace` 所在目录或当前目录），文件名取 `download` 属性（清洗 `/\\:*?"<>|` 与控制字符、截断 120 字符），缺省取 URL 末段，空则 `download.bin`，已存在则加 `<ms>-` 前缀；日志 `download saved path=… bytes=… name="…" mime="…" pane=…`。页面 `fetch` 失败（如无 CORS 的跨源）时回退到 embedder 侧纯 `http://` GET（`http_get`，HTTP/1.0 + `Connection: close`），`https://` 跨源失败记 `download failed pane=… url=… reason=…`。**`Content-Disposition: attachment` 响应不支持**（引擎无下载管线，会把响应当普通文档渲染）。
 
 ## embedder controls（自绘叠加层）
 
@@ -81,11 +83,11 @@ shell-launch [url] [OPTIONS]
 
 ## 历史 / 书签 / 标签页
 
-- 文件位置：`--history` / `--bookmarks` 显式指定，或由 `--workspace` 派生 `<workspace>.history.json` / `<workspace>.bookmarks.json`。
-- 历史：`record_visit` 每帧按当前 URL 去重记录，标题异步回填（`history title url=… title="…"`）；`pending_nav`（900ms）守卫避免导航/切标签瞬间的旧 URL/旧标题污染历史与标签标题。
-- 书签：`Ctrl+D` 切换，`Ctrl+B` 面板选择。
-- 标签页：`TabState { title, urls: Vec<(PaneId, String)>, focused }`，新建标签保留当前页为初始 URL；切换时 `load_tab` 重载各窗格并更新 `current_url`/`pane.url`。
-- 退出时保存并打印 `history saved path=… count=N` / `bookmarks saved path=… count=N`。
+- 文件位置：`--history` / `--bookmarks` 显式指定，或由 `--workspace` 派生 `<workspace>.history.json` / `<workspace>.bookmarks.json` / `<workspace>.tabs.json`。
+- 历史：`record_visit` 每帧按当前 URL 去重记录，标题异步回填（`history title url=… title="…"`）；`pending_nav`（900ms）守卫避免导航/切标签瞬间的旧 URL/旧标题污染历史与标签标题。`Ctrl+H` 面板里 `Delete` 删除选中项（`history remove url=… count=…`）并立即写盘。
+- 书签：`Ctrl+D` 切换，`Ctrl+B` 面板选择；面板里 `Delete` 删除（`bookmark remove url=… count=…`）、`F2` 改名（`bookmark rename open url=… title="…"` → 输入缓冲 → Enter `bookmark rename url=… title="…"` / Esc `bookmark rename cancel`），两者都立即写盘。
+- 标签页：`TabState { title, urls: Vec<(PaneId, String)>, focused }`，新建标签保留当前页为初始 URL；切换时 `load_tab` 重载各窗格并更新 `current_url`/`pane.url`。退出时 `save_tabs()` 把 `{version:1, active, tabs:[{title, focused, urls:[{pane, url}]}]}` 写到 `<workspace>.tabs.json`（`tabs saved path=… tabs=N active=K`）；下次带同一 `--workspace` 启动时 `load_tabs()` 读回（`tabs loaded …`），`init_servo` 用恢复的标签列表替代初始单标签（`tabs restored path=… tabs=N active=K`），活动标签的 `urls`/`focused` 按当前窗格覆盖，其余标签保留原快照（切回去时 `load_tab` 重载）。
+- 退出时保存并打印 `history saved path=… count=N` / `bookmarks saved path=… count=N` / `tabs saved path=… tabs=N active=K`。
 
 ## browse-graph 联动
 
@@ -151,7 +153,7 @@ Windows 的 `shell-launch.exe` 因需本地 fork 构建环境，体积约 180MB�
 # 单元测试（7 个：select 扁平化/颜色十六进制、历史与书签过滤、地址栏建议优先级与去重、地址栏 about:/file: typed 建议、URL 规范化（含 about:/file:）、IME 状态机、Spool Envelope+CRC+规范 JSON）
 cargo test --offline --bin shell-launch
 
-# WSL2 Xvfb 回归（约 90s；需要 xvfb、xdotool、xdpyinfo、curl、python3；主运行 --seconds 78）
+# WSL2 Xvfb 回归（约 110s；需要 xvfb、xdotool、xdpyinfo、curl、python3；主运行 --seconds 96）
 SHELL_LAUNCH_BIN=/root/g0c/target-linux/debug/shell-launch ./regression.sh
 # 追加 MCP Handoff Dock 断言
 SHELL_LAUNCH_BIN=… SHELL_LAUNCH_MCP=/root/g3/bin/browserd-mcp SHELL_LAUNCH_BRIDGE=/root/g3/bin/servo-bridge ./regression.sh
@@ -164,7 +166,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shell-launch\win-input
 `win-input-test.ps1` 的确定性加固：窗口置顶并固定几何（物理像素 800×600 @ 40,40）；每个输入步骤前 `EnsureFocus` 校验 `GetForegroundWindow()` 是否就是被测窗口（不是就 `FocusWindow` 拉回前台，5 次仍失败则 `ABORT` 退出码 2，绝不把按键/鼠标事件发给别的窗口）；地址栏键入前切 en-US 键盘布局（`LoadKeyboardLayout('00000409')` + `WM_INPUTLANGCHANGEREQUEST`）并 `ImmAssociateContext($h, 0)` 解除中文 IME 关联；结束时对日志断言关键步骤（`ime control`/`clipboard`/`context menu open`/`address submit`/`select submit`/`color picker submit`/`file picker submit`/`dialog open`/`tooltip show`/`bookmarks open`/`history open`/`tab new`/`tab switch`/`tab closed` 等），缺失返回 1。窗口发现用 `EnumWindows`（PID + 可见 + 尺寸 ≥200×150 + class 不含 `Event Target`）而不是 `Process.MainWindowHandle`（后者会取到 winit 的隐藏事件目标窗口 15×15）。运行期间请保持桌面可交互、不要切走窗口/锁屏；`ABORT` 时会打印当前前台窗口 class/title 与 `app_exited`。
 ```
 
-回归脚本覆盖：上屏/缩放重排/历史/查找高亮/多窗格合成/命令面板/平铺/工作区/交互空闲 `Ctrl+Q`、IME 与右键菜单/剪贴板/链接、embedder controls（select/color/file/alert/confirm/prompt/tooltip）、历史与书签面板、标签页新建/切换/关闭、页面缩放（`zoom factor=1.10/0.91/1.00`）、另存页面（`page saved path=… bytes=…`，并校验落盘 HTML 里 `href="http://127.0.0.1:PORT/red.html"` 已绝对化且 `data:` 图片保持不变）、地址栏自动补全（`address select url=…/red.html source=history index=0`）、退出前再按 `Ctrl+=` 让焦点窗格停在 1.10，重启后断言 `zoom restored factor=1.10 pane=1` 且工作区 JSON 含 `"zoom":1.1`、可选图谱 Spool→ingest→search→open 闭环（含 `bg-cli stats` 与 `bg-cli search --json`）。
+回归脚本覆盖：上屏/缩放重排/历史/查找高亮/多窗格合成/命令面板/平铺/工作区/交互空闲 `Ctrl+Q`、IME 与右键菜单/剪贴板/链接、embedder controls（select/color/file/alert/confirm/prompt/tooltip）、历史与书签面板（含 `bookmark rename open/rename/remove`、`history remove`）、标签页新建/切换/关闭与持久化（`tabs saved path=`、重启 `tabs restored path=`）、页面缩放（`zoom factor=1.10/0.91/1.00`）、另存页面（`page saved path=… bytes=…`，并校验落盘 HTML 里 `href="http://127.0.0.1:PORT/red.html"` 已绝对化且 `data:` 图片保持不变）、下载（点击 `<a download>` → `download saved path=… bytes=16 name="report.txt" mime="text/plain" pane=1` 且落盘内容为 `download-payload`）、地址栏自动补全（`address select url=…/red.html source=history index=0`）、退出前再按 `Ctrl+=` 让焦点窗格停在 1.10，重启后断言 `zoom restored factor=1.10 pane=1` 且工作区 JSON 含 `"zoom":1.1`、可选图谱 Spool→ingest→search→open 闭环（含 `bg-cli stats` 与 `bg-cli search --json`）。
 
 ## 已知限制
 
@@ -175,4 +177,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shell-launch\win-input
 - 标签页按窗格 URL 集合保存/重载，不是独立进程级隔离；历史/书签为纯 JSON 文件，无同步。
 - 回归中 `<input type=color>` 无 `change` 事件，由页面 probe 读值验证。
 - 另存页面只保存改写后的 `documentElement.outerHTML`（不下载子资源/不内联样式表，也不含 iframe 内部 DOM）。
+- 下载只覆盖 `<a download>` / `<area download>` 点击（`download` 属性）；`Content-Disposition: attachment` 响应仍被当普通文档渲染（Servo 0.9.0 无下载管线）；单文件上限 2 MiB，无断点/进度/取消 UI。
 - 地址栏自动补全只在显式按 `↑`/`↓` 时采用建议，不自动补全输入框内容；`about:`/`file:`/`data:` 的「直接打开」建议不参与历史/书签匹配。

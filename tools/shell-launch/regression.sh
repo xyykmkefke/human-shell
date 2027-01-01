@@ -57,6 +57,7 @@ cat > "$PAGE_DIR/index.html" <<'HTML'
 <button id="prompt" style="position:fixed;top:340px;left:180px;width:70px;height:26px" onclick="document.title='Prompt:'+prompt('nm?','d')">prompt</button>
 <img id="tip" alt="tip-text" width="60" height="26" style="position:fixed;top:340px;left:270px;background:#4488cc" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
 <button id="probe" style="position:fixed;top:380px;left:20px;width:110px;height:24px" onclick="document.title='Probe:'+document.getElementById('color').value">probe</button>
+<a id="dl" download="report.txt" href="download.txt" style="position:fixed;top:420px;left:20px;font-size:20px;padding:4px;background:#eef;z-index:10">dl</a>
 <div class="blk"><p>first needle-item here</p></div>
 <div class="blk"><p>second needle-item here</p></div>
 <div class="blk"><p>third needle-item here</p></div>
@@ -72,6 +73,7 @@ cat > "$PAGE_DIR/blue.html" <<'HTML'
 <body style="margin:0;background:#0000ff"><h1 style="color:#ffffff">BLUE</h1></body></html>
 HTML
 
+printf 'download-payload' > "$PAGE_DIR/download.txt"
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$PAGE_DIR" >/dev/null 2>&1 &
 HTTP_PID=$!
 sleep 0.5
@@ -86,8 +88,8 @@ export DISPLAY="$DISPLAY_NUM"
 unset WAYLAND_DISPLAY
 
 echo "upload-payload" > /tmp/shell-launch-regression-upload.txt
-rm -f "$WS" "$WS.history.json" "$WS.bookmarks.json" "$LOG" "$LOG2" "$LOG3"
-ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 78 --workspace "$WS")
+rm -f "$WS" "$WS.history.json" "$WS.bookmarks.json" "$WS.tabs.json" /tmp/report.txt "$LOG" "$LOG2" "$LOG3"
+ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 96 --workspace "$WS")
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then
   ARGS+=(--mcp "$SHELL_LAUNCH_MCP" --bridge "${SHELL_LAUNCH_BRIDGE:-/root/g3/bin/servo-bridge}" --spool "${SHELL_LAUNCH_SPOOL:-/tmp/shell-launch-spool}")
 fi
@@ -257,6 +259,12 @@ sleep 0.3
 xdotool key ctrl+s
 sleep 0.6
 
+# 下载（<a download> → 注入钩子 fetch → 落盘到 workspace 目录）
+xdotool mousemove --window "$WID" 34 432
+sleep 0.1
+xdotool click 1
+sleep 0.9
+
 # 地址栏自动补全（历史命中：键入 red → Down 选中 → Enter 打开；再回 index）
 xdotool key ctrl+l
 sleep 0.2
@@ -387,6 +395,30 @@ sleep 1.5
 xdotool key ctrl+w
 sleep 1.5
 
+# 书签改名（Ctrl+B → F2 → 键入 x → Enter）与删除（Delete）→ Esc
+xdotool key ctrl+b
+sleep 0.5
+xdotool key F2
+sleep 0.2
+xdotool type --delay 30 "x"
+sleep 0.2
+xdotool key Return
+sleep 0.3
+xdotool key Delete
+sleep 0.3
+xdotool key Escape
+sleep 0.3
+
+# 历史删除（Ctrl+H → Down → Delete）→ Esc
+xdotool key ctrl+h
+sleep 0.5
+xdotool key Down
+sleep 0.2
+xdotool key Delete
+sleep 0.3
+xdotool key Escape
+sleep 0.3
+
 if [ -n "${SHELL_LAUNCH_BG_CLI:-}" ]; then
   # 图谱搜索：Ctrl+G → 键入 needle → Enter 搜索 → Enter 打开命中（index.html）
   xdotool key ctrl+g
@@ -498,6 +530,14 @@ else
   echo "FAIL: saved page absolute urls (path='$SAVED_PAGE')"
   FAIL=1
 fi
+check_re 'download saved path=.* bytes=16 name="report\.txt" mime="text/plain" pane=1'
+DL_PATH="$(grep -o 'download saved path=[^ ]*' "$LOG" | head -1 | cut -d= -f2)"
+if [ -n "$DL_PATH" ] && [ -f "$DL_PATH" ] && [ "$(cat "$DL_PATH")" = "download-payload" ]; then
+  echo "PASS: downloaded file content"
+else
+  echo "FAIL: downloaded file content (path='$DL_PATH')"
+  FAIL=1
+fi
 check_re 'address select url=http://127\.0\.0\.1:[0-9]+/red\.html source=history index=0'
 check 'find query="needle-item" count=3 index=0'
 check 'find query="needle-item" count=3 index=1'
@@ -547,6 +587,11 @@ check 'tab init index=1/1 panes=1 focused=1'
 check "bookmark add url=http://127.0.0.1:$PORT/index.html title=\"Shell Launch Regression\" count=1"
 check "bookmark add url=http://127.0.0.1:$PORT/red.html title=\"Red Pane\" count=2"
 check 'bookmarks open entries=2'
+check_re 'bookmark rename open url=http://127\.0\.0\.1:[0-9]+/index\.html title="Shell Launch Regression"'
+check_re 'bookmark rename url=http://127\.0\.0\.1:[0-9]+/index\.html title="Shell Launch Regressionx"'
+check_re 'bookmark remove url=http://127\.0\.0\.1:[0-9]+/index\.html count=1'
+check_re 'history remove url=http://127\.0\.0\.1:[0-9]+/(index|red|blue)\.html count=[0-9]+'
+check 'tabs saved path='
 check "bookmark select url=http://127.0.0.1:$PORT/index.html"
 check 'history open entries='
 check "history select url=http://127.0.0.1:$PORT/red.html"
@@ -571,6 +616,7 @@ check2 "composite views=2 panes=2 composited=2"
 check2 "present frames=1 size=800x600 canvas=800x600"
 check2 "[shell-launch] frames="
 check2 "zoom restored factor=1.10 pane=1"
+check2 "tabs restored path="
 
 SAVED="$(grep -o 'workspace saved path=[^ ]* panes=[0-9]* focused=[0-9]*' "$LOG" | head -1)"
 RESTORED="$(grep -o 'workspace restored path=[^ ]* panes=[0-9]* focused=[0-9]*' "$LOG2" | head -1)"

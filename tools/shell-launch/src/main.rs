@@ -32,8 +32,9 @@ use servo::{
     EmbedderControlId, FilePicker as ServoFilePicker, ImeEvent, InputEvent, KeyState,
     KeyboardEvent, Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
     MouseMoveEvent, RenderingContext, RgbColor, SelectElement, SelectElementOptionOrOptgroup,
-    ServoBuilder, SimpleDialog as ServoSimpleDialog, StringRequest, TooltipControl, WebView,
-    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    ServoBuilder, SimpleDialog as ServoSimpleDialog, StringRequest, TooltipControl,
+    UserContentManager, UserScript, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint,
+    WheelDelta, WheelEvent, WheelMode,
 };
 use shell_app::{Action, Keymap, ShellSession};
 use shell_compositor::SurfaceSpec;
@@ -281,6 +282,7 @@ struct PaneControls {
     color: Option<ServoColorPicker>,
     file: Option<ServoFilePicker>,
     dialog: Option<(EmbedderControlId, ServoSimpleDialog)>,
+    downloads: Vec<(EmbedderControlId, ServoSimpleDialog, String)>,
     tooltip: Option<TooltipControl>,
     hidden: Vec<EmbedderControlId>,
 }
@@ -388,6 +390,14 @@ impl WebViewDelegate for LaunchDelegate {
                 self.controls.borrow_mut().file = Some(picker);
             }
             EmbedderControl::SimpleDialog(dialog) => {
+                let message = dialog.message().to_string();
+                if message.starts_with(DOWNLOAD_SENTINEL) {
+                    self.controls
+                        .borrow_mut()
+                        .downloads
+                        .push((control_id, dialog, message));
+                    return;
+                }
                 let kind = match &dialog {
                     ServoSimpleDialog::Alert(_) => "Alert",
                     ServoSimpleDialog::Confirm(_) => "Confirm",
@@ -395,9 +405,7 @@ impl WebViewDelegate for LaunchDelegate {
                 };
                 log(&format!(
                     "dialog control pane={} kind={} message={:?}",
-                    self.pane.0,
-                    kind,
-                    dialog.message()
+                    self.pane.0, kind, message
                 ));
                 self.controls.borrow_mut().dialog = Some((control_id, dialog));
             }
@@ -719,6 +727,179 @@ struct PaneView {
     delegate: Rc<LaunchDelegate>,
     webview: WebView,
     zoom: f32,
+}
+
+const DOWNLOAD_SENTINEL: &str = "\u{1}SLDL:";
+
+const DOWNLOAD_HOOK_JS: &str = r#"
+(() => {
+  if (window.__shellLaunchDownloadHook) return;
+  window.__shellLaunchDownloadHook = true;
+  const SENT = '\u0001SLDL:';
+  const enc = (u8) => {
+    let s = '';
+    for (let i = 0; i < u8.length; i += 0x8000) {
+      s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    }
+    return btoa(s);
+  };
+  const send = (obj) => { try { window.alert(SENT + JSON.stringify(obj)); } catch (e) {} };
+  const run = async (url, name) => {
+    try {
+      const r = await fetch(url, { credentials: 'include' });
+      if (!r.ok) throw new Error('http ' + r.status);
+      const buf = new Uint8Array(await r.arrayBuffer());
+      if (buf.length > 2 * 1024 * 1024) throw new Error('too large: ' + buf.length);
+      send({ name: name || '', mime: r.headers.get('content-type') || '', url: url, b64: enc(buf) });
+    } catch (e) {
+      send({ name: name || '', url: url, error: String(e && e.message ? e.message : e) });
+    }
+  };
+  document.addEventListener('click', (ev) => {
+    const t = ev.target;
+    const a = t && t.closest ? t.closest('a[download],area[download]') : null;
+    if (!a) return;
+    ev.preventDefault();
+    const raw = a.getAttribute('href') || '';
+    if (!raw) return;
+    let abs;
+    try { abs = new URL(raw, document.baseURI || location.href).href; } catch (e) { return; }
+    run(abs, a.getAttribute('download') || '');
+  }, true);
+})();
+"#;
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in input.as_bytes() {
+        if b == b'=' || b == b'\n' || b == b'\r' {
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn http_get(raw: &str) -> Option<(Vec<u8>, String)> {
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?;
+    let port = url.port().unwrap_or(80);
+    let mut stream = std::net::TcpStream::connect((host, port)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(4000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(4000)));
+    let mut path = url.path().to_string();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(q) = url.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+    let req = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: shell-launch\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).ok()?;
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&resp[..split]).to_string();
+    let status = head.lines().next()?.split_whitespace().nth(1)?;
+    if status != "200" {
+        return None;
+    }
+    let mime = head
+        .lines()
+        .find_map(|l| {
+            let low = l.to_lowercase();
+            low.strip_prefix("content-type:")
+                .map(|v| v.trim().to_string())
+        })
+        .unwrap_or_default();
+    Some((resp[split + 4..].to_vec(), mime))
+}
+
+fn sanitize_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim().to_string();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed.chars().take(120).collect()
+}
+
+fn download_file_name(name: &str, url: &str) -> String {
+    let from_attr = sanitize_file_name(name);
+    if !from_attr.is_empty() {
+        return from_attr;
+    }
+    let from_url = Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut segs| segs.next_back().map(|s| s.to_string()))
+        })
+        .map(|s| sanitize_file_name(&s))
+        .unwrap_or_default();
+    if from_url.is_empty() {
+        "download.bin".to_string()
+    } else {
+        from_url
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct DownloadRequest {
+    name: String,
+    mime: String,
+    url: String,
+    b64: String,
+    error: String,
+}
+
+impl DownloadRequest {
+    fn parse(message: &str) -> Option<Self> {
+        let payload = message.strip_prefix(DOWNLOAD_SENTINEL)?;
+        let value = serde_json::from_str::<Value>(payload).ok()?;
+        let field = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        Some(Self {
+            name: field("name"),
+            mime: field("mime"),
+            url: field("url"),
+            b64: field("b64"),
+            error: field("error"),
+        })
+    }
 }
 
 const SAVE_PAGE_JS: &str = r#"
@@ -2160,8 +2341,13 @@ struct App {
     bookmarks: Vec<Bookmark>,
     history_path: Option<String>,
     bookmarks_path: Option<String>,
+    tabs_path: Option<String>,
     tabs: Vec<TabState>,
+    tabs_restored: Vec<TabState>,
+    tabs_restored_active: usize,
     active_tab: usize,
+    bookmark_edit: Option<(usize, String)>,
+    user_content_manager: Option<Rc<UserContentManager>>,
     panel_selected: usize,
     pending_nav: Option<(PaneId, String, Instant)>,
     graph_spool: Option<SpoolWriter>,
@@ -2245,6 +2431,7 @@ impl App {
                 .as_ref()
                 .map(|w| format!("{w}.bookmarks.json"))
         });
+        let tabs_path = cli.workspace.as_ref().map(|w| format!("{w}.tabs.json"));
         let graph_stream = cli
             .graph_stream
             .clone()
@@ -2319,8 +2506,13 @@ impl App {
             bookmarks: Vec::new(),
             history_path,
             bookmarks_path,
+            tabs_path,
             tabs: Vec::new(),
+            tabs_restored: Vec::new(),
+            tabs_restored_active: 0,
             active_tab: 0,
+            bookmark_edit: None,
+            user_content_manager: None,
             panel_selected: 0,
             pending_nav: None,
             graph_spool,
@@ -2333,6 +2525,7 @@ impl App {
         };
         app.load_history();
         app.load_bookmarks();
+        app.load_tabs();
         app
     }
 
@@ -2389,7 +2582,10 @@ impl App {
                 format!("命令面板: {} — shell-launch", self.session.palette.query())
             }
             InputMode::History(q) => format!("历史: {q} — shell-launch"),
-            InputMode::Bookmarks(q) => format!("书签: {q} — shell-launch"),
+            InputMode::Bookmarks(q) => match &self.bookmark_edit {
+                Some((_, buf)) => format!("书签改名: {buf} — shell-launch"),
+                None => format!("书签: {q} — shell-launch"),
+            },
             InputMode::Graph(q) => format!("图谱: {q} — shell-launch"),
             InputMode::Normal => {
                 if page.is_empty() {
@@ -2439,6 +2635,7 @@ impl App {
             color: None,
             file: None,
             dialog: None,
+            downloads: Vec::new(),
             tooltip: None,
             hidden: Vec::new(),
         }));
@@ -2451,12 +2648,15 @@ impl App {
             controls,
         });
         let rc: Rc<dyn RenderingContext> = context.clone();
-        let webview = WebViewBuilder::new(servo, rc)
+        let mut builder = WebViewBuilder::new(servo, rc)
             .url(url.clone())
             .hidpi_scale_factor(Scale::new(1.0))
             .delegate(delegate.clone())
-            .clipboard_delegate(self.clipboard.clone())
-            .build();
+            .clipboard_delegate(self.clipboard.clone());
+        if let Some(ucm) = self.user_content_manager.clone() {
+            builder = builder.user_content_manager(ucm);
+        }
+        let webview = builder.build();
         let zoom = self
             .session
             .panes
@@ -2587,6 +2787,9 @@ impl App {
             .preferences(servo::Preferences::default())
             .event_loop_waker(Box::new(WinitWaker(self.proxy.clone())))
             .build();
+        let ucm = Rc::new(UserContentManager::new(&servo));
+        ucm.add_script(Rc::new(UserScript::new(DOWNLOAD_HOOK_JS.to_string(), None)));
+        self.user_content_manager = Some(ucm);
         self.servo = Some(servo);
         self.current_url = url.to_string();
         self.sync_views();
@@ -2620,16 +2823,33 @@ impl App {
             .clone()
             .unwrap_or_else(|| "Tab 1".to_string());
         let pane_count = urls.len();
-        self.tabs = vec![TabState {
-            title: tab_title,
-            urls,
-            focused,
-        }];
-        self.active_tab = 0;
-        log(&format!(
-            "tab init index=1/1 panes={pane_count} focused={}",
-            focused.0
-        ));
+        if self.tabs_restored.is_empty() {
+            self.tabs = vec![TabState {
+                title: tab_title,
+                urls,
+                focused,
+            }];
+            self.active_tab = 0;
+            log(&format!(
+                "tab init index=1/1 panes={pane_count} focused={}",
+                focused.0
+            ));
+        } else {
+            self.tabs = std::mem::take(&mut self.tabs_restored);
+            self.active_tab = self
+                .tabs_restored_active
+                .min(self.tabs.len().saturating_sub(1));
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.urls = urls;
+                tab.focused = focused;
+            }
+            log(&format!(
+                "tabs restored path={} tabs={} active={}",
+                self.tabs_path.clone().unwrap_or_default(),
+                self.tabs.len(),
+                self.active_tab
+            ));
+        }
         self.refresh_title();
     }
 
@@ -2736,17 +2956,7 @@ impl App {
             log("page save skipped empty");
             return;
         }
-        let dir = self
-            .cli
-            .workspace
-            .as_ref()
-            .and_then(|p| {
-                std::path::Path::new(p)
-                    .parent()
-                    .map(|d| d.to_path_buf())
-                    .filter(|d| !d.as_os_str().is_empty())
-            })
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let dir = self.output_dir();
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -2978,6 +3188,169 @@ impl App {
                 self.session.layout().len()
             )),
             Err(e) => eprintln!("[shell-launch] workspace save failed: {e}"),
+        }
+    }
+
+    fn output_dir(&self) -> PathBuf {
+        self.cli
+            .workspace
+            .as_ref()
+            .and_then(|p| {
+                std::path::Path::new(p)
+                    .parent()
+                    .map(|d| d.to_path_buf())
+                    .filter(|d| !d.as_os_str().is_empty())
+            })
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn handle_download(&mut self, pane: PaneId, message: &str) {
+        let Some(req) = DownloadRequest::parse(message) else {
+            log(&format!(
+                "download ignored pane={} reason=bad-payload",
+                pane.0
+            ));
+            return;
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut mime = req.mime.clone();
+        let mut failure = req.error.clone();
+        if failure.is_empty() {
+            match base64_decode(&req.b64) {
+                Some(decoded) => bytes = decoded,
+                None => failure = "bad-base64".to_string(),
+            }
+        }
+        if bytes.is_empty() {
+            match http_get(&req.url) {
+                Some((fetched, fetched_mime)) => {
+                    bytes = fetched;
+                    if mime.is_empty() {
+                        mime = fetched_mime;
+                    }
+                    failure.clear();
+                }
+                None => {
+                    if failure.is_empty() {
+                        failure = "empty".to_string();
+                    }
+                }
+            }
+        }
+        if bytes.is_empty() {
+            log(&format!(
+                "download failed pane={} url={} reason={failure:?}",
+                pane.0, req.url
+            ));
+            return;
+        }
+        let name = download_file_name(&req.name, &req.url);
+        let dir = self.output_dir();
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let mut path = dir.join(&name);
+        if path.exists() {
+            path = dir.join(format!("{ms}-{name}"));
+        }
+        match std::fs::write(&path, &bytes) {
+            Ok(()) => log(&format!(
+                "download saved path={} bytes={} name={name:?} mime={mime:?} pane={}",
+                path.display(),
+                bytes.len(),
+                pane.0
+            )),
+            Err(e) => log(&format!(
+                "download failed pane={} url={} reason={:?}",
+                pane.0,
+                req.url,
+                format!("{e}")
+            )),
+        }
+    }
+
+    fn load_tabs(&mut self) {
+        let Some(path) = self.tabs_path.clone() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        let tabs: Vec<TabState> = value
+            .get("tabs")
+            .and_then(|t| t.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| {
+                        let title = t
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let focused =
+                            PaneId(t.get("focused").and_then(|v| v.as_u64()).unwrap_or(1));
+                        let urls: Vec<(PaneId, String)> = t
+                            .get("urls")
+                            .and_then(|u| u.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|e| {
+                                        let pane = PaneId(e.get("pane")?.as_u64()?);
+                                        let url = e.get("url")?.as_str()?.to_string();
+                                        Some((pane, url))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some(TabState {
+                            title,
+                            urls,
+                            focused,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.tabs_restored_active =
+            value.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        self.tabs_restored = tabs;
+        log(&format!(
+            "tabs loaded path={} tabs={} active={}",
+            path,
+            self.tabs_restored.len(),
+            self.tabs_restored_active
+        ));
+    }
+
+    fn save_tabs(&mut self) {
+        let Some(path) = self.tabs_path.clone() else {
+            return;
+        };
+        self.save_current_tab();
+        let tabs: Vec<Value> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                json!({
+                    "title": t.title,
+                    "focused": t.focused.0,
+                    "urls": t.urls.iter().map(|(p, u)| json!({"pane": p.0, "url": u})).collect::<Vec<Value>>(),
+                })
+            })
+            .collect();
+        let body = json!({ "version": 1, "active": self.active_tab, "tabs": tabs }).to_string();
+        match std::fs::write(&path, &body) {
+            Ok(()) => log(&format!(
+                "tabs saved path={} tabs={} active={}",
+                path,
+                self.tabs.len(),
+                self.active_tab
+            )),
+            Err(e) => eprintln!("[shell-launch] tabs save failed: {e}"),
         }
     }
 
@@ -4273,9 +4646,13 @@ impl App {
         let mut new_dialog = None;
         let mut new_tooltip = None;
         let mut hidden: Vec<EmbedderControlId> = Vec::new();
+        let mut downloads: Vec<(PaneId, ServoSimpleDialog, String)> = Vec::new();
         for view in &self.views {
             let mut c = view.delegate.controls.borrow_mut();
             hidden.append(&mut c.hidden);
+            while let Some((_id, dialog, message)) = c.downloads.pop() {
+                downloads.push((view.pane, dialog, message));
+            }
             if new_select.is_none() {
                 if let Some(s) = c.select.take() {
                     new_select = Some((view.pane, s));
@@ -4301,6 +4678,10 @@ impl App {
                     new_tooltip = Some((view.pane, s));
                 }
             }
+        }
+        for (pane, dialog, message) in downloads {
+            self.handle_download(pane, &message);
+            dialog.dismiss();
         }
         for id in hidden {
             let overlay_hit = self
@@ -5319,6 +5700,20 @@ impl App {
                         }
                         return;
                     }
+                    Key::Named(NamedKey::Delete) => {
+                        if let Some(idx) = matches.get(self.panel_selected).copied() {
+                            if idx < self.history.len() {
+                                let e = self.history.remove(idx);
+                                log(&format!(
+                                    "history remove url={} count={}",
+                                    e.url,
+                                    self.history.len()
+                                ));
+                                self.save_history();
+                                self.panel_selected = 0;
+                            }
+                        }
+                    }
                     Key::Named(NamedKey::ArrowDown) => {
                         if !matches.is_empty() {
                             self.panel_selected = (self.panel_selected + 1) % matches.len();
@@ -5346,6 +5741,37 @@ impl App {
                 self.refresh_title();
             }
             InputMode::Bookmarks(mut q) => {
+                if let Some((idx, mut buf)) = self.bookmark_edit.take() {
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            log("bookmark rename cancel");
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            if let Some(b) = self.bookmarks.get_mut(idx) {
+                                b.title = buf.clone();
+                                let url = b.url.clone();
+                                log(&format!("bookmark rename url={url} title={buf:?}"));
+                                self.save_bookmarks();
+                            }
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            buf.pop();
+                            self.bookmark_edit = Some((idx, buf));
+                        }
+                        Key::Character(c)
+                            if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                        {
+                            buf.push_str(c.as_str());
+                            self.bookmark_edit = Some((idx, buf));
+                        }
+                        _ => {
+                            self.bookmark_edit = Some((idx, buf));
+                        }
+                    }
+                    self.mode = InputMode::Bookmarks(q);
+                    self.refresh_title();
+                    return;
+                }
                 let matches = filter_bookmarks(&self.bookmarks, &q);
                 match &key {
                     Key::Named(NamedKey::Escape) => {
@@ -5380,7 +5806,20 @@ impl App {
                                     b.url,
                                     self.bookmarks.len()
                                 ));
+                                self.save_bookmarks();
                                 self.panel_selected = 0;
+                            }
+                        }
+                    }
+                    Key::Named(NamedKey::F2) => {
+                        if let Some(idx) = matches.get(self.panel_selected).copied() {
+                            if let Some(b) = self.bookmarks.get(idx) {
+                                let title = b.title.clone();
+                                log(&format!(
+                                    "bookmark rename open url={} title={title:?}",
+                                    b.url
+                                ));
+                                self.bookmark_edit = Some((idx, title));
                             }
                         }
                     }
@@ -6584,6 +7023,7 @@ impl App {
         self.save_workspace();
         self.save_history();
         self.save_bookmarks();
+        self.save_tabs();
         self.run_graph_ingest();
         let (pixels, non_blank, red) = self.last_readback.unwrap_or((0, 0, 0));
         let title = self
@@ -7037,5 +7477,32 @@ mod tests {
             "file:///C:/tmp/a.html"
         );
         assert!(normalize_url("   ").is_none());
+    }
+
+    #[test]
+    fn download_helpers_parse_and_names() {
+        assert_eq!(base64_decode("ZG93bmxvYWQ="), Some(b"download".to_vec()));
+        assert_eq!(base64_decode("QQ=="), Some(vec![b'A']));
+        assert_eq!(base64_decode("!!!"), None);
+        let msg = format!(
+            "{DOWNLOAD_SENTINEL}{{\"name\":\"a.txt\",\"mime\":\"text/plain\",\"url\":\"http://x/y\",\"b64\":\"QQ==\"}}"
+        );
+        let req = DownloadRequest::parse(&msg).expect("parse");
+        assert_eq!(req.name, "a.txt");
+        assert_eq!(req.mime, "text/plain");
+        assert_eq!(req.url, "http://x/y");
+        assert_eq!(req.b64, "QQ==");
+        assert!(req.error.is_empty());
+        assert!(DownloadRequest::parse("plain alert").is_none());
+        assert_eq!(sanitize_file_name("a/b:c*d?.txt"), "a_b_c_d_.txt");
+        assert_eq!(
+            download_file_name("report.txt", "http://x/other.bin"),
+            "report.txt"
+        );
+        assert_eq!(
+            download_file_name("", "http://x/dir/data.csv?x=1"),
+            "data.csv"
+        );
+        assert_eq!(download_file_name("", "http://x/"), "download.bin");
     }
 }

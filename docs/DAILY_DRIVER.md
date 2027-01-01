@@ -413,6 +413,25 @@ frames=1035 … title="Red Page" url=http://127.0.0.1:8789/red.html present=253 
 - **`wpt-actionable.md`**：把 #1 拆成「判据 / 已落地补丁（0004–0010）/ A 类可 fork 小 bug（P1 `installedapp/*`、`postMessage_CryptoKey_insecure`；P2 trusted-types CSP 等）/ B 类上游大改 / C 类媒体栈不可做 / 执行流程」。
 - **第七轮续**：fork `0011`（Get Installed Related Apps，`Navigator.webidl` + `Bindings.conf` + `navigator.rs`）→ `installedapp/` **2/2 as expected**（原 0/2）；`webmessaging/postMessage_CryptoKey_insecure.sub.html` 复跑 `EXIT=0`；补丁链 16 个；Windows exe 重编含 `0008–0011`（188613632 B，SHA256 `93462d20…7c9d`，asset id `981751821`）替换 `v1.3.4` Release 资产。
 
+## 4.11 缩放持久化 / 地址栏 about:·file: / 另存页面绝对 URL / Spool 标题原子读取 + trusted-types P2 结案（2027-01-01，用户「都做完」）
+
+### 4.11.1 `shell-launch` 收尾功能
+
+- **页面缩放持久化到工作区**：`shell-app` 的 `PaneSession` 新增 `zoom: f32`（`save_workspace` 写 `"zoom":…`；`load_workspace` 读 `zoom`，缺字段按 1.0，越界 clamp 0.5–2.5；派生 `PartialEq, Eq` → `PartialEq`）。`shell-launch` 的 `zoom_focused`/`zoom_reset` 同步写回 `session.panes`；`create_view` 建视图时按 session 缩放调用 `webview.set_page_zoom` 并记 `zoom restored factor=1.10 pane=1`；新窗格默认 1.0。`shell-app` 单测新增 `shell_session_workspace_zoom_roundtrip`（roundtrip / 旧 JSON 无字段 / 越界 clamp），7 passed。
+- **地址栏 `about:`/`file:`**：`normalize_url` 对 `file:` 原样保留（`file:/C:/…` → `file:///C:/…`）；`address_suggestions` 对 `about:`/`file:`/`data:` 查询置顶一条 `source=typed` 的「直接打开」建议（不参与历史/书签匹配，`about:blank` 也允许），其余查询行为不变。单测新增 `address_suggestions_typed_schemes`、扩展 `normalize_url_rules`，7 passed。
+- **另存页面连带资源地址**：`Ctrl+S` 改走 `SAVE_PAGE_JS`：克隆 `document.documentElement`，把 `a/area/link[href]`、`img/script/iframe/frame/embed/source/track/video/audio[src]`、`video[poster]`、`form[action]`、`input/button[formaction]`、`object[data]`、`use[href]` 与 `[srcset]` 的相对 URL 按 `document.baseURI || location.href` 改写为绝对地址（`data:`/`blob:`/`javascript:`/`about:`/`mailto:`/`tel:`/`#` 保持原样），返回 `<!DOCTYPE html>` 换行 + `outerHTML`；日志仍为 `page saved path=… bytes=…`。
+- **图谱 Spool 节点标题/正文原子读取**：`flush_spool_visit` 改为一次 `eval_js` 取 `JSON.stringify({title: document.title || '', text: document.body ? document.body.innerText.slice(0, 4000) : ''})`，不再用 `webview.page_title()`（URL 变更后它仍返回上一页标题）。修复 MCP 回归中 `graph spool visit … url=…/index.html title="Red Pane"` 的竞态（MCP 模式曾因此 `graph hit index=0` 断言失败）；标题为空时仍延后到下一帧重试。
+- **回归新增**：落盘 HTML 校验（`href="http://127.0.0.1:$PORT/red.html"` 且 `data:` 图片保持、无 `href="red.html"`）、退出前 `Ctrl+=` 停在 1.10 → 重启断言 `zoom restored factor=1.10 pane=1`、工作区 JSON `"zoom":1.1`。WSL2 普通（含图谱）+ MCP 两模式 `LAUNCH_REGRESSION_EXIT=0`；`cargo fmt -- --check` 0 差异。
+- **Windows**：`shell-launch.exe` 重编（188619264 B，SHA256 `17650ab9f4ae8bc21d1b7e0c5bfdfbfb34c0caac57d6533393eefc0e46a330f7`）；无输入注入冒烟 `--frames 10 --seconds 2` → `frames=990 fences_ok=991 gl_fences_ok=991 … complete=true title="WinSmoke135" present=104 exit=0`；把工作区 JSON `zoom` 改 1.1 再启动 → `zoom restored factor=1.10 pane=1`、`frames=850 … exit=0`。
+
+### 4.11.2 `trusted-types` P2 结案（无需补丁）
+
+- 复现与根因：top2-trusted-types（2026-12-30，`/root/g3/wpt-top2-trusted-types.log`）里 `script-enforcement-008/009.https.html` 的 `script-src CSP directive is properly set.` 报 `window.crypto.subtle is undefined`。检查 fork：`Crypto.webidl` 的 `subtle` 属性带 `// skip-unless CARGO_FEATURE_SUBTLECRYPTO`；`script` 的 `subtlecrypto` feature → `script_webcrypto/subtlecrypto` → `script_bindings/subtlecrypto`（`components/script_webcrypto/Cargo.toml` 已转发），默认 features（`servo/default_web_features` 含 `subtlecrypto`）在当前构建里已满足；尝试在 `components/script/Cargo.toml` 重复转发 `script_bindings/subtlecrypto` 时 cargo 判定无变化（0.98s no-op），说明特性早已开启 → 旧日志来自当时未暴露 `crypto.subtle` 的旧 servoshell，非 Trusted Types bug，无需 fork 补丁（改动已回退）。
+- 复测（当前 16 补丁链 servoshell）：`trusted-types/script-enforcement-008/009.https.html` **2/2 as expected**（`/root/g3/wpt-cand-tt-subtle.log`，exit 0）；`WebCryptoAPI/digest/` **2/2 as expected**（`/root/g3/wpt-cand-webcrypto-digest.log`，exit 0）；全目录 `trusted-types/` **250 测试 / 249 as expected**（792.2 s，`/root/g3/wpt-cand-tt-full.log`），唯一意外 `trusted-types-navigation.html?21-25`（form-submission javascript: URL）单进程复跑 `Ran 44 checks (36 subtests, 8 tests) … Got 0 unexpected results`（`/root/g3/wpt-cand-tt-nav.log`，exit 0），判为并行 debug 负载下的偶发。
+- 文档：`servo-core/gate3/wpt-actionable.md` P2 行结案、`gate3/wpt-results.md` 新增 `cand-tt-subtle`/`cand-tt-full`/`cand-webcrypto-digest` 行并更正 WebCryptoAPI 归因、`CHANGELOG.md`。
+
+- **发布**：`human-shell` tag `v1.3.5`（`6bbaa5c`）`release.yml` run `53093589105` **success**：`human-shell-x86_64-unknown-linux-gnu.tar.gz` 50782943 B（SHA256 `2d913589…6ef64`）、`human-shell-x86_64-pc-windows-msvc.zip` 489946 B（SHA256 `3b912938…80241`）、`SHA256SUMS.txt` 215 B；经 API 上传 `shell-launch.exe` 188619264 B（SHA256 `17650ab9…30f7`，asset id `982038268`），Release id `506162670`，notes `C:/tmp/rel-hs-135.md`。
+
 ## 5. 风险
 
 - **渲染接线**：§4.8 起多窗格为**单一共享 GL 上下文 + 每窗格 RGBA8 FBO 纹理**，`GpuPresenter` 直接 `glBlitFramebuffer` 合成到窗口 widget surface（UI 叠加层为透明纹理 + GLSL 着色器混合），不再逐窗格回读/CPU 拼接/整幅上传；每窗格仍各自持有 Servo 进程内渲染线程与 WebView，窗格数增长时内存线性增加（恢复 3 窗格约 900MB+）；`connection()/adapter()` 返回 `None` 使 WebGL external image 不可用；统计仍每帧回读窗口帧缓冲（`composite`/`present` 日志与回归断言依赖）。Dock 仍用 `WindowPresenter`（CPU 360×120 画布）。

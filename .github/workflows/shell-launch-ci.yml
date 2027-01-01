@@ -1,0 +1,206 @@
+name: shell-launch-ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "tools/shell-launch/**"
+      - ".github/workflows/shell-launch-ci.yml"
+  pull_request:
+    paths:
+      - "tools/shell-launch/**"
+
+env:
+  # tools/shell-launch 是独立 workspace（不在根 workspace 里），这里单独跑单测、回归与行覆盖。
+  SHELL_LAUNCH_MIN_LINES: 0
+
+jobs:
+  shell-launch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: install build dependencies (Ubuntu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates ccache clang cmake curl g++ git gperf \
+            gstreamer1.0-libav gstreamer1.0-plugins-bad gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-tools \
+            libdbus-1-dev libegl1-mesa-dev libfreetype6-dev libges-1.0-dev \
+            libgl1-mesa-dri libgles2-mesa-dev libglib2.0-dev \
+            libgstreamer-plugins-bad1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-good1.0-dev libgstrtspserver-1.0-dev libharfbuzz-dev \
+            liblzma-dev libudev-dev libunwind-dev libvulkan1 libx11-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-0 \
+            libxkbcommon0 libxmu-dev libxmu6 llvm-dev m4 xorg-dev \
+            xvfb xdotool x11-utils
+
+      - name: clone servo v0.9.0 + servo-core fork patches (incl. 0004/0005/0006/0007/0008/0009/0010/0011)
+        run: |
+          set -e
+          # 必须克隆在 human-shell 工作区之外：嵌套在工作区内时 cargo 会把 servo 的 path 依赖当作本仓 workspace 成员，
+          # 继承 human-shell 根 manifest 的 [workspace.package]（无 rust-version）导致 manifest 解析失败
+          mkdir -p "$RUNNER_TEMP/servo-build"
+          cd "$RUNNER_TEMP/servo-build"
+          git clone --depth 1 --branch main https://github.com/xyykmkefke/servo-core.git servo-core-src
+          git clone --depth 1 --branch v0.9.0 https://github.com/servo/servo.git servo
+          cd servo
+          git config user.email ci@local
+          git config user.name ci
+          awk '/^diff --git/{f=1} f' ../servo-core-src/gate0c/c1b/c1b.patch > /tmp/c1b.diff
+          git apply --exclude=Cargo.lock /tmp/c1b.diff
+          git add -A && git commit -q -m "gate0c C1b"
+          git am ../servo-core-src/gate0c/c3/c3.patch
+          git am ../servo-core-src/gate0c/c4/c4.patch
+          git am ../servo-core-src/gate1/g3b/g3b.patch
+          git apply ../servo-core-src/gate3/zenith-content-worker.patch
+          git apply ../servo-core-src/fork/0004-gate3-shadow-root-bind-to-tree-deep-nesting.patch
+          git apply ../servo-core-src/fork/0005-gate3-style-thread-stack-32mb.patch
+          git apply ../servo-core-src/fork/0006-gate3-select-hide-control-on-blur.patch
+          git apply ../servo-core-src/fork/0007-gate3-script-gc-after-pipeline-exit.patch
+          git apply ../servo-core-src/fork/0008-gate3-script-gc-live-heap-threshold.patch
+          git apply ../servo-core-src/fork/0009-gate3-window-management-reject-outside-web-app.patch
+          git apply ../servo-core-src/fork/0010-gate3-beacon-keepalive-record-sync.patch
+          git apply ../servo-core-src/fork/0011-gate3-get-installed-related-apps.patch
+          git log --oneline -7
+
+      - name: cargo fmt --check (shell-launch)
+        run: cargo fmt --manifest-path tools/shell-launch/Cargo.toml -- --check
+
+      - name: cargo test shell-launch (unit tests)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -e
+          cargo test -j 4 --manifest-path tools/shell-launch/Cargo.toml --bin shell-launch \
+            --config "patch.crates-io.servo.path='$RUNNER_TEMP/servo-build/servo/components/servo'"
+
+      - name: cargo build shell-launch (debug, for regression)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -e
+          cargo build -j 4 --manifest-path tools/shell-launch/Cargo.toml --bin shell-launch \
+            --config "patch.crates-io.servo.path='$RUNNER_TEMP/servo-build/servo/components/servo'"
+          ls -la tools/shell-launch/target/debug/shell-launch
+
+      - name: regression.sh (Xvfb + xdotool)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          set -e
+          export SHELL_LAUNCH_BIN="$PWD/tools/shell-launch/target/debug/shell-launch"
+          cd tools/shell-launch
+          ./regression.sh
+
+      - name: upload regression logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shell-launch-regression-logs
+          path: |
+            /tmp/shell-launch-regression*.log
+            /tmp/shell-launch-workspace*.json
+          if-no-files-found: ignore
+
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: install build dependencies (Ubuntu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates ccache clang cmake curl g++ git gperf \
+            gstreamer1.0-libav gstreamer1.0-plugins-bad gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-tools \
+            libdbus-1-dev libegl1-mesa-dev libfreetype6-dev libges-1.0-dev \
+            libgl1-mesa-dri libgles2-mesa-dev libglib2.0-dev \
+            libgstreamer-plugins-bad1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-good1.0-dev libgstrtspserver-1.0-dev libharfbuzz-dev \
+            liblzma-dev libudev-dev libunwind-dev libvulkan1 libx11-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-0 \
+            libxkbcommon0 libxmu-dev libxmu6 llvm-dev m4 xorg-dev
+
+      - name: clone servo v0.9.0 + servo-core fork patches (incl. 0004/0005/0006/0007/0008/0009/0010/0011)
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/servo-build"
+          cd "$RUNNER_TEMP/servo-build"
+          git clone --depth 1 --branch main https://github.com/xyykmkefke/servo-core.git servo-core-src
+          git clone --depth 1 --branch v0.9.0 https://github.com/servo/servo.git servo
+          cd servo
+          git config user.email ci@local
+          git config user.name ci
+          awk '/^diff --git/{f=1} f' ../servo-core-src/gate0c/c1b/c1b.patch > /tmp/c1b.diff
+          git apply --exclude=Cargo.lock /tmp/c1b.diff
+          git add -A && git commit -q -m "gate0c C1b"
+          git am ../servo-core-src/gate0c/c3/c3.patch
+          git am ../servo-core-src/gate0c/c4/c4.patch
+          git am ../servo-core-src/gate1/g3b/g3b.patch
+          git apply ../servo-core-src/gate3/zenith-content-worker.patch
+          git apply ../servo-core-src/fork/0004-gate3-shadow-root-bind-to-tree-deep-nesting.patch
+          git apply ../servo-core-src/fork/0005-gate3-style-thread-stack-32mb.patch
+          git apply ../servo-core-src/fork/0006-gate3-select-hide-control-on-blur.patch
+          git apply ../servo-core-src/fork/0007-gate3-script-gc-after-pipeline-exit.patch
+          git apply ../servo-core-src/fork/0008-gate3-script-gc-live-heap-threshold.patch
+          git apply ../servo-core-src/fork/0009-gate3-window-management-reject-outside-web-app.patch
+          git apply ../servo-core-src/fork/0010-gate3-beacon-keepalive-record-sync.patch
+          git apply ../servo-core-src/fork/0011-gate3-get-installed-related-apps.patch
+          git log --oneline -7
+
+      - name: cargo llvm-cov shell-launch (unit tests, lcov + summary)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -e
+          cargo llvm-cov --manifest-path tools/shell-launch/Cargo.toml --bin shell-launch \
+            --config "patch.crates-io.servo.path='$RUNNER_TEMP/servo-build/servo/components/servo'" \
+            --lcov --output-path lcov-shell-launch.info \
+            --fail-under-lines "$SHELL_LAUNCH_MIN_LINES"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcov-shell-launch
+          path: lcov-shell-launch.info
+          if-no-files-found: error

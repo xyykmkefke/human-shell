@@ -55,12 +55,48 @@ for id in $existing_ids; do
 done
 
 sha="$(sha256sum "$exe" | cut -d' ' -f1)"
-resp="$(curl -sS --max-time 1800 "${resolve_upload[@]}" -X POST \
-  -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" \
-  -H "Content-Type: application/octet-stream" --data-binary @"$exe" \
-  "https://uploads.github.com/repos/$repo/releases/$release_id/assets?name=shell-launch.exe")"
-printf '%s' "$resp" | py -c '
+resp_file="$(mktemp)"
+trap 'rm -f "$resp_file"' EXIT
+asset_id=""
+for attempt in 1 2 3 4; do
+  http="$(curl -sS --max-time 1800 "${resolve_upload[@]}" -X POST \
+    -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" \
+    -H "Content-Type: application/octet-stream" --data-binary @"$exe" \
+    "https://uploads.github.com/repos/$repo/releases/$release_id/assets?name=shell-launch.exe" \
+    -o "$resp_file" -w '%{http_code}' || true)"
+  echo "upload attempt $attempt http=$http"
+  if [ "$http" = "201" ] || [ "$http" = "422" ]; then
+    asset_id="$(py -c '
 import json, sys
-d = json.load(sys.stdin)
-print("asset id", d.get("id"), "name", d.get("name"), "size", d.get("size"), "state", d.get("state"), "digest", d.get("digest"), "msg", d.get("message"))'
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+errs = d.get("errors") or []
+exists = d.get("message") == "Validation Failed" and any(e.get("code") == "already_exists" for e in errs)
+print(("EXISTS:" + str(d.get("id", ""))) if exists else (str(d["id"]) if d.get("id") else ""))' "$resp_file")"
+    case "$asset_id" in
+    EXISTS:*)
+      old_id="${asset_id#EXISTS:}"
+      echo "asset already exists ($old_id), deleting and retrying"
+      curl -sS "${resolve_api[@]}" -X DELETE \
+        -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" \
+        "https://api.github.com/repos/$repo/releases/assets/$old_id" >/dev/null
+      asset_id=""
+      sleep 3
+      continue
+      ;;
+    "") : ;;
+    *) break ;;
+    esac
+  fi
+  sleep 5
+done
+if [ -z "$asset_id" ]; then
+  echo "upload failed, last response:" >&2
+  cat "$resp_file" >&2
+  echo >&2
+  exit 1
+fi
+py -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print("asset id", d.get("id"), "name", d.get("name"), "size", d.get("size"), "state", d.get("state"), "digest", d.get("digest"), "msg", d.get("message"))' "$resp_file"
 echo "local sha256=$sha"

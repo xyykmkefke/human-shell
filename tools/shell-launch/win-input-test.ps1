@@ -35,6 +35,32 @@ public class Native {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadKeyboardLayout(string pwszKLID, uint Flags);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
   public struct POINT { public int X; public int Y; }
+  public struct RECT { public int L; public int T; public int R; public int B; }
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder sb, int max);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder sb, int max);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+  // 找到被测进程真正的主窗口：跳过 winit 的隐藏事件目标窗口（class "Winit Thread Event Target"，15x15）
+  public static IntPtr FindAppWindow(int pid) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, l) => {
+      uint wpid;
+      GetWindowThreadProcessId(h, out wpid);
+      if (wpid != (uint)pid) return true;
+      if (!IsWindowVisible(h)) return true;
+      RECT r;
+      GetWindowRect(h, out r);
+      if (r.R - r.L < 200 || r.B - r.T < 150) return true;
+      var sb = new System.Text.StringBuilder(256);
+      GetClassName(h, sb, 256);
+      if (sb.ToString().IndexOf("Event Target", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+      found = h;
+      return false;
+    }, IntPtr.Zero);
+    return found;
+  }
 }
 "@
 [Native]::SetProcessDPIAware() | Out-Null
@@ -57,13 +83,19 @@ $url = "http://127.0.0.1:$Port/index.html"
 $p = Start-Process -FilePath $Exe -ArgumentList @("`"$url`"") -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
 $h = [IntPtr]::Zero
 for ($i = 0; $i -lt 150; $i++) {
-  $p.Refresh()
-  if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $h = $p.MainWindowHandle; break }
+  $h = [Native]::FindAppWindow($p.Id)
+  if ($h -ne [IntPtr]::Zero) { break }
   Start-Sleep -Milliseconds 100
 }
 if ($h -eq [IntPtr]::Zero) { Write-Output 'NO_WINDOW'; try { $p.Kill() } catch {}; try { $http.Kill() } catch {}; exit 1 }
 function AbortRun([string]$why) {
-  Write-Output ("ABORT " + $why)
+  $fg = [Native]::GetForegroundWindow()
+  $sb = New-Object System.Text.StringBuilder 256
+  [void][Native]::GetClassName($fg, $sb, 256)
+  $tb = New-Object System.Text.StringBuilder 256
+  [void][Native]::GetWindowText($fg, $tb, 256)
+  $p.Refresh()
+  Write-Output ("ABORT " + $why + " fg_class=[" + $sb.ToString() + "] fg_title=[" + $tb.ToString() + "] app_exited=" + $p.HasExited)
   try { $p.Kill() } catch {}
   try { $http.Kill() } catch {}
   exit 2
@@ -315,7 +347,7 @@ $expect = @(
   @('clipboard set text_len=[1-9]', 'clipboard set'),
   @('clipboard get text_len=[1-9]', 'clipboard get'),
   @('context menu open pane=', 'context menu open'),
-  @('page title="Red Pane"', 'navigate red'),
+  @('page title="Red Page"', 'navigate red'),
   @('address submit raw=', 'address submit'),
   @('select submit pane=', 'select submit'),
   @('color picker submit pane=', 'color picker submit'),
@@ -329,7 +361,7 @@ $expect = @(
   @('tab new index=2/2', 'tab new'),
   @('tab switch index=', 'tab switch'),
   @('tab closed title=', 'tab closed'),
-  @('page title="Blue Pane"', 'navigate blue')
+  @('page title="Blue Page"', 'navigate blue')
 )
 $failed = @()
 foreach ($e in $expect) {

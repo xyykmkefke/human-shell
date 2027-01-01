@@ -36,9 +36,9 @@ shell-launch [url] [OPTIONS]
 
 | 键 | 作用 |
 | --- | --- |
-| `Ctrl+L` | 地址栏（无 scheme 的 localhost/127.0.0.1 补 `http://`，其余补 `https://`） |
+| `Ctrl+L` | 地址栏（无 scheme 的 localhost/127.0.0.1 补 `http://`，其余补 `https://`）；输入时按 `↑`/`↓` 在历史/书签建议中循环选择，Enter 打开选中项（未选中时按原样提交 URL） |
 | `Ctrl+F` | 页内查找（DOM `<mark>` 高亮 + `scrollIntoView`，Enter 下一个） |
-| `Ctrl+Shift+P` | 命令面板（17 命令：平铺/查找/历史/书签/标签页/图谱/缩放/退出等） |
+| `Ctrl+Shift+P` | 命令面板（21 命令：平铺/查找/历史/书签/标签页/图谱/缩放/退出/页面缩放/另存页面等） |
 | `Ctrl+H` | 历史面板（倒序、最多 8 条、大小写不敏感匹配 url/title） |
 | `Ctrl+B` | 书签面板（Enter 打开，Esc 取消） |
 | `Ctrl+D` | 切换当前页书签 |
@@ -47,11 +47,19 @@ shell-launch [url] [OPTIONS]
 | `Ctrl+W` | 关闭当前标签页（仅剩一个时忽略） |
 | `Ctrl+G` | browse-graph 图谱搜索面板（Enter 搜索 → Enter 打开命中） |
 | `Alt+Left` / `Alt+Right` / `Ctrl+R` | 后退 / 前进 / 重载 |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 当前焦点窗格页面缩放（×1.1 / ÷1.1 / 复位 1.0，范围 0.5–2.5） |
+| `Ctrl+S` | 另存当前页 HTML 到工作区所在目录（`page-<ms>.html`） |
 | `Ctrl+Shift+H/V/W`、`Alt+H/J/K/L`、`Ctrl+Shift+=/-` | 平铺分割 / 关闭 / 焦点 / 缩放比例 |
 | `Ctrl+C/V/X/A` | 页面与自绘输入框的剪贴板操作 |
 | `Ctrl+Q` | 退出（保存状态） |
 
 文本输入模式下全局 chord 仍生效；`Esc` 关闭面板/菜单/overlay 并回到 Normal。
+
+## 地址栏自动补全 / 页面缩放 / 另存页面
+
+- **地址栏自动补全**：`Ctrl+L` 打开地址栏后，输入前缀会从书签（倒序优先）+ 历史（倒序）里匹配 URL/标题，按 URL 去重、跳过 `about:blank`、最多 8 条；`↑`/`↓` 循环选择（选中行高亮，顶栏显示 `ADDR: <query>  (Enter open  Up/Down pick  Esc cancel)`），Enter 打开选中建议（日志 `address select url=… source=history|bookmark index=…`）。没有按 `↑`/`↓` 时 Enter 仍按原样提交（`address submit raw="…"`），行为与旧版一致。
+- **页面缩放**：`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 调原生 `WebView::set_page_zoom`，只作用于焦点窗格，步进 ×1.1，clamp 0.5–2.5，日志 `zoom factor=1.10 pane=1`；缩放值不写入工作区（重启回到 1.0）。命令面板 `cmd:zoom-in` / `cmd:zoom-out` / `cmd:zoom-reset` 等价。
+- **另存页面**：`Ctrl+S`（或 `cmd:save-page`）对焦点窗格 `eval_js("document.documentElement ? document.documentElement.outerHTML : ''", 1500)`，把 HTML 写到 `--workspace` 所在目录（未传时写到当前目录）的 `page-<毫秒时间戳>.html`，日志 `page saved path=… bytes=…`；页面为空时 `page save skipped empty`，写盘失败 `page save failed …`。只保存 HTML 文本，不抓子资源/iframe 内容。
 
 ## embedder controls（自绘叠加层）
 
@@ -140,10 +148,10 @@ Windows 的 `shell-launch.exe` 因需本地 fork 构建环境，体积约 180MB�
 ## 测试
 
 ```bash
-# 单元测试（5 个：select 扁平化/颜色十六进制、历史与书签过滤、URL 规范化、IME 状态机、Spool Envelope+CRC+规范 JSON）
+# 单元测试（6 个：select 扁平化/颜色十六进制、历史与书签过滤、地址栏建议优先级与去重、URL 规范化、IME 状态机、Spool Envelope+CRC+规范 JSON）
 cargo test --offline --bin shell-launch
 
-# WSL2 Xvfb 回归（约 75s；需要 xvfb、xdotool、xdpyinfo、curl、python3）
+# WSL2 Xvfb 回归（约 90s；需要 xvfb、xdotool、xdpyinfo、curl、python3；主运行 --seconds 78）
 SHELL_LAUNCH_BIN=/root/g0c/target-linux/debug/shell-launch ./regression.sh
 # 追加 MCP Handoff Dock 断言
 SHELL_LAUNCH_BIN=… SHELL_LAUNCH_MCP=/root/g3/bin/browserd-mcp SHELL_LAUNCH_BRIDGE=/root/g3/bin/servo-bridge ./regression.sh
@@ -152,9 +160,11 @@ SHELL_LAUNCH_BIN=… SHELL_LAUNCH_BG_CLI=/root/g3/bin/bg-cli ./regression.sh
 
 # Windows 原生输入自动化（拖选/剪贴板/右键菜单/IME/地址栏/历史/Ctrl+Q 及本轮新功能）
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\shell-launch\win-input-test.ps1 -Exe D:\capy-build\servo-target\debug\shell-launch.exe
+
+`win-input-test.ps1` 的确定性加固：窗口置顶并固定几何（物理像素 800×600 @ 40,40）；每个输入步骤前 `EnsureFocus` 校验 `GetForegroundWindow()` 是否就是被测窗口（不是就 `FocusWindow` 拉回前台，5 次仍失败则 `ABORT` 退出码 2，绝不把按键/鼠标事件发给别的窗口）；地址栏键入前切 en-US 键盘布局（`LoadKeyboardLayout('00000409')` + `WM_INPUTLANGCHANGEREQUEST`）并 `ImmAssociateContext($h, 0)` 解除中文 IME 关联；结束时对日志断言关键步骤（`ime control`/`clipboard`/`context menu open`/`address submit`/`select submit`/`color picker submit`/`file picker submit`/`dialog open`/`tooltip show`/`bookmarks open`/`history open`/`tab new`/`tab switch`/`tab closed` 等），缺失返回 1。运行期间请保持桌面可交互、不要切走窗口。
 ```
 
-回归脚本覆盖：上屏/缩放重排/历史/查找高亮/多窗格合成/命令面板/平铺/工作区/交互空闲 `Ctrl+Q`、IME 与右键菜单/剪贴板/链接、embedder controls（select/color/file/alert/confirm/prompt/tooltip）、历史与书签面板、标签页新建/切换/关闭、可选图谱 Spool→ingest→search→open 闭环（含 `bg-cli stats` 与 `bg-cli search --json`）。
+回归脚本覆盖：上屏/缩放重排/历史/查找高亮/多窗格合成/命令面板/平铺/工作区/交互空闲 `Ctrl+Q`、IME 与右键菜单/剪贴板/链接、embedder controls（select/color/file/alert/confirm/prompt/tooltip）、历史与书签面板、标签页新建/切换/关闭、页面缩放（`zoom factor=1.10/0.91/1.00`）、另存页面（`page saved path=… bytes=…`）、地址栏自动补全（`address select url=…/red.html source=history index=0`）、可选图谱 Spool→ingest→search→open 闭环（含 `bg-cli stats` 与 `bg-cli search --json`）。
 
 ## 已知限制
 
@@ -164,3 +174,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shell-launch\win-input
 - 文件选择器为路径输入框（无系统文件对话框）；prompt 为单行输入。
 - 标签页按窗格 URL 集合保存/重载，不是独立进程级隔离；历史/书签为纯 JSON 文件，无同步。
 - 回归中 `<input type=color>` 无 `change` 事件，由页面 probe 读值验证。
+- 页面缩放不持久化到工作区（重启回到 1.0）；另存页面只保存 `documentElement.outerHTML`，不含子资源与 iframe。
+- 地址栏自动补全只在显式按 `↑`/`↓` 时采用建议，不自动补全输入框内容。

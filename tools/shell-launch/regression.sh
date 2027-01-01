@@ -87,7 +87,7 @@ unset WAYLAND_DISPLAY
 
 echo "upload-payload" > /tmp/shell-launch-regression-upload.txt
 rm -f "$WS" "$WS.history.json" "$WS.bookmarks.json" "$LOG" "$LOG2" "$LOG3"
-ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 62 --workspace "$WS")
+ARGS=("http://127.0.0.1:$PORT/index.html" --frames 30 --seconds 78 --workspace "$WS")
 if [ -n "${SHELL_LAUNCH_MCP:-}" ]; then
   ARGS+=(--mcp "$SHELL_LAUNCH_MCP" --bridge "${SHELL_LAUNCH_BRIDGE:-/root/g3/bin/servo-bridge}" --spool "${SHELL_LAUNCH_SPOOL:-/tmp/shell-launch-spool}")
 fi
@@ -242,6 +242,36 @@ xdotool key alt+Right
 sleep 0.9
 xdotool key ctrl+r
 sleep 0.9
+
+# 页面缩放（Ctrl+= 放大 / Ctrl+- 缩小 / Ctrl+0 复位）
+xdotool key ctrl+equal
+sleep 0.3
+xdotool key ctrl+minus
+sleep 0.3
+xdotool key ctrl+minus
+sleep 0.3
+xdotool key ctrl+0
+sleep 0.3
+
+# 另存页面（Ctrl+S → HTML 写到 workspace 所在目录）
+xdotool key ctrl+s
+sleep 0.6
+
+# 地址栏自动补全（历史命中：键入 red → Down 选中 → Enter 打开；再回 index）
+xdotool key ctrl+l
+sleep 0.2
+xdotool type --delay 20 "red"
+sleep 0.3
+xdotool key Down
+sleep 0.2
+xdotool key Return
+sleep 1.2
+xdotool key ctrl+l
+sleep 0.2
+xdotool type --delay 20 "127.0.0.1:$PORT/index.html"
+sleep 0.2
+xdotool key Return
+sleep 1.2
 
 # embedder controls：<select> 下拉（Down → Enter 选 Beta）
 xdotool mousemove --window "$WID" 50 245
@@ -453,6 +483,11 @@ check_re 'context menu open pane=1 items=7 labels=\["Cut", "Copy", "Paste", "Sel
 check "context menu dismiss pane=1"
 check "page title=\"Red Pane\""
 check "address open"
+check "zoom factor=1.10 pane=1"
+check "zoom factor=0.91 pane=1"
+check_re 'zoom factor=1\.00 pane=1'
+check_re 'page saved path=.* bytes=[1-9][0-9]*'
+check_re 'address select url=http://127\.0\.0\.1:[0-9]+/red\.html source=history index=0'
 check 'find query="needle-item" count=3 index=0'
 check 'find query="needle-item" count=3 index=1'
 check_re 'find query="needle-item" count=3 index=1 scrollY=[1-9][0-9]* rect=\([0-9]+,[0-9]+,[1-9][0-9]*,[1-9][0-9]*\)'

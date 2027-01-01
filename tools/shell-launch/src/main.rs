@@ -714,6 +714,7 @@ struct PaneView {
     context: Rc<GpuPaneContext>,
     delegate: Rc<LaunchDelegate>,
     webview: WebView,
+    zoom: f32,
 }
 
 fn eval_js(
@@ -1903,6 +1904,49 @@ fn filter_bookmarks(bookmarks: &[Bookmark], query: &str) -> Vec<usize> {
     out
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct AddressSuggestion {
+    url: String,
+    title: String,
+    source: &'static str,
+}
+
+fn address_suggestions(
+    history: &[HistoryEntry],
+    bookmarks: &[Bookmark],
+    query: &str,
+) -> Vec<AddressSuggestion> {
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<AddressSuggestion> = Vec::new();
+    if q.is_empty() {
+        return out;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut push = |url: &str, title: &str, source: &'static str| {
+        if url.is_empty() || url == "about:blank" || seen.iter().any(|u| u == url) {
+            return;
+        }
+        seen.push(url.to_string());
+        out.push(AddressSuggestion {
+            url: url.to_string(),
+            title: title.to_string(),
+            source,
+        });
+    };
+    for b in bookmarks.iter().rev() {
+        if b.url.to_lowercase().contains(&q) || b.title.to_lowercase().contains(&q) {
+            push(&b.url, &b.title, "bookmark");
+        }
+    }
+    for h in history.iter().rev() {
+        if h.url.to_lowercase().contains(&q) || h.title.to_lowercase().contains(&q) {
+            push(&h.url, &h.title, "history");
+        }
+    }
+    out.truncate(8);
+    out
+}
+
 fn ime_composition(prev: &str, next: &str) -> Option<(CompositionState, String)> {
     if next.is_empty() {
         if prev.is_empty() {
@@ -2115,6 +2159,10 @@ impl App {
             ("cmd:new-tab", "New Tab"),
             ("cmd:next-tab", "Next Tab"),
             ("cmd:bookmark-add", "Bookmark This Page"),
+            ("cmd:zoom-in", "Zoom In"),
+            ("cmd:zoom-out", "Zoom Out"),
+            ("cmd:zoom-reset", "Zoom Reset"),
+            ("cmd:save-page", "Save Page"),
             ("cmd:graph-search", "Graph Search"),
             ("cmd:graph-ingest", "Graph Ingest"),
             ("cmd:save", "Save Workspace"),
@@ -2372,6 +2420,7 @@ impl App {
             context,
             delegate,
             webview,
+            zoom: 1.0,
         });
         if self.session.compositor.surface(pane).is_none() {
             let _ = self
@@ -2585,7 +2634,76 @@ impl App {
         }
     }
 
+    fn zoom_focused(&mut self, factor: f32) {
+        let focused = self.focused_pane();
+        let Some(view) = self.views.iter_mut().find(|v| v.pane == focused) else {
+            return;
+        };
+        let next = (view.zoom * factor).clamp(0.5, 2.5);
+        view.zoom = next;
+        view.webview.set_page_zoom(next);
+        log(&format!("zoom factor={next:.2} pane={}", focused.0));
+        self.ui_dirty = true;
+    }
+
+    fn zoom_reset(&mut self) {
+        let focused = self.focused_pane();
+        let Some(view) = self.views.iter_mut().find(|v| v.pane == focused) else {
+            return;
+        };
+        view.zoom = 1.0;
+        view.webview.set_page_zoom(1.0);
+        log(&format!("zoom factor=1.00 pane={}", focused.0));
+        self.ui_dirty = true;
+    }
+
+    fn save_page(&mut self) {
+        let focused = self.focused_pane();
+        let Some(servo) = self.servo.as_ref() else {
+            return;
+        };
+        let Some(view) = self.views.iter().find(|v| v.pane == focused) else {
+            return;
+        };
+        let html = eval_js(
+            &view.webview,
+            servo,
+            "document.documentElement ? document.documentElement.outerHTML : ''",
+            1500,
+        )
+        .unwrap_or_default();
+        if html.is_empty() {
+            log("page save skipped empty");
+            return;
+        }
+        let dir = self
+            .cli
+            .workspace
+            .as_ref()
+            .and_then(|p| {
+                std::path::Path::new(p)
+                    .parent()
+                    .map(|d| d.to_path_buf())
+                    .filter(|d| !d.as_os_str().is_empty())
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!("page-{ms}.html"));
+        match std::fs::write(&path, html.as_bytes()) {
+            Ok(()) => log(&format!(
+                "page saved path={} bytes={}",
+                path.display(),
+                html.len()
+            )),
+            Err(e) => log(&format!("page save failed path={} err={e}", path.display())),
+        }
+    }
+
     fn open_address(&mut self) {
+        self.panel_selected = usize::MAX;
         self.mode = InputMode::Address(String::new());
         self.refresh_title();
         log("address open");
@@ -2648,6 +2766,10 @@ impl App {
             "cmd:new-tab" => self.new_tab(),
             "cmd:next-tab" => self.switch_tab(1),
             "cmd:bookmark-add" => self.toggle_bookmark(),
+            "cmd:zoom-in" => self.zoom_focused(1.1),
+            "cmd:zoom-out" => self.zoom_focused(1.0 / 1.1),
+            "cmd:zoom-reset" => self.zoom_reset(),
+            "cmd:save-page" => self.save_page(),
             "cmd:graph-search" => self.open_graph(),
             "cmd:graph-ingest" => self.run_graph_ingest(),
             "cmd:save" => self.save_workspace(),
@@ -3503,6 +3625,22 @@ impl App {
                     }
                     "Ctrl+G" => {
                         self.open_graph();
+                        return;
+                    }
+                    "Ctrl+=" => {
+                        self.zoom_focused(1.1);
+                        return;
+                    }
+                    "Ctrl+-" => {
+                        self.zoom_focused(1.0 / 1.1);
+                        return;
+                    }
+                    "Ctrl+0" => {
+                        self.zoom_reset();
+                        return;
+                    }
+                    "Ctrl+S" => {
+                        self.save_page();
                         return;
                     }
                     _ => {}
@@ -4940,6 +5078,7 @@ impl App {
         let mode = std::mem::replace(&mut self.mode, InputMode::Normal);
         match mode {
             InputMode::Address(mut q) => {
+                let suggestions = address_suggestions(&self.history, &self.bookmarks, &q);
                 match &key {
                     Key::Named(NamedKey::Escape) => {
                         self.mode = InputMode::Normal;
@@ -4948,20 +5087,52 @@ impl App {
                         return;
                     }
                     Key::Named(NamedKey::Enter) => {
-                        log(&format!("address submit raw={q:?}"));
+                        let picked = suggestions.get(self.panel_selected).cloned();
                         self.refresh_title();
-                        if !q.trim().is_empty() {
-                            self.navigate(&q);
+                        match picked {
+                            Some(sug) => {
+                                log(&format!(
+                                    "address select url={} source={} index={}",
+                                    sug.url, sug.source, self.panel_selected
+                                ));
+                                self.navigate(&sug.url);
+                            }
+                            None => {
+                                log(&format!("address submit raw={q:?}"));
+                                if !q.trim().is_empty() {
+                                    self.navigate(&q);
+                                }
+                            }
                         }
                         return;
                     }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        if !suggestions.is_empty() {
+                            self.panel_selected = if self.panel_selected == usize::MAX {
+                                0
+                            } else {
+                                (self.panel_selected + 1) % suggestions.len()
+                            };
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowUp) => {
+                        if !suggestions.is_empty() {
+                            self.panel_selected = if self.panel_selected == usize::MAX {
+                                suggestions.len() - 1
+                            } else {
+                                (self.panel_selected + suggestions.len() - 1) % suggestions.len()
+                            };
+                        }
+                    }
                     Key::Named(NamedKey::Backspace) => {
                         q.pop();
+                        self.panel_selected = usize::MAX;
                     }
                     Key::Character(c)
                         if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
                     {
                         q.push_str(c.as_str());
+                        self.panel_selected = usize::MAX;
                     }
                     _ => {}
                 }
@@ -5329,7 +5500,9 @@ impl App {
         };
         let bar_text = match &self.mode {
             InputMode::Normal => format!("NORMAL  {}", self.current_url),
-            InputMode::Address(q) => format!("ADDR: {q}{pre}_   (Enter open  Esc cancel)"),
+            InputMode::Address(q) => {
+                format!("ADDR: {q}{pre}_   (Enter open  Up/Down pick  Esc cancel)")
+            }
             InputMode::Find(q) => format!(
                 "FIND: {q}{pre}_  {}/{}  (Enter next  Esc close)",
                 if self.find_ui.1 > 0 {
@@ -5444,6 +5617,55 @@ impl App {
                     },
                 );
                 let line = format!("{}{}  {}", if is_sel { "> " } else { "  " }, e.title, e.url);
+                fonts.draw_text(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    6.0 * s,
+                    y as f32 + 2.0 * s,
+                    &line,
+                    12.0 * s,
+                    if is_sel {
+                        (255, 230, 160, 255)
+                    } else {
+                        (220, 225, 235, 255)
+                    },
+                );
+                y += row_h + 1;
+            }
+        }
+        if let InputMode::Address(q) = &self.mode {
+            let suggestions = address_suggestions(&self.history, &self.bookmarks, q);
+            let row_h = (18.0 * s) as i32;
+            let mut y = (20.0 * s) as i32;
+            for (row, sug) in suggestions.iter().enumerate() {
+                let is_sel = row == self.panel_selected;
+                fill_rect(
+                    buf,
+                    ui_w,
+                    ui_h,
+                    0,
+                    y,
+                    self.canvas_w as i32,
+                    row_h,
+                    if is_sel {
+                        (90, 60, 30, 240)
+                    } else {
+                        (24, 26, 34, 225)
+                    },
+                );
+                let title = if sug.title.is_empty() {
+                    "(untitled)"
+                } else {
+                    sug.title.as_str()
+                };
+                let line = format!(
+                    "{}{} [{}]  {}",
+                    if is_sel { "> " } else { "  " },
+                    title,
+                    sug.source,
+                    sug.url
+                );
                 fonts.draw_text(
                     buf,
                     ui_w,
@@ -6663,6 +6885,39 @@ mod tests {
         assert_eq!(filter_bookmarks(&bookmarks, ""), vec![0, 1]);
         assert_eq!(filter_bookmarks(&bookmarks, "two"), vec![1]);
         assert!(filter_bookmarks(&bookmarks, "nope").is_empty());
+    }
+
+    #[test]
+    fn address_suggestions_priority_and_dedupe() {
+        let history = vec![
+            HistoryEntry {
+                url: "https://a.example/one".into(),
+                title: "Alpha".into(),
+            },
+            HistoryEntry {
+                url: "https://b.example/two".into(),
+                title: "Beta".into(),
+            },
+            HistoryEntry {
+                url: "https://a.example/one".into(),
+                title: "Alpha again".into(),
+            },
+        ];
+        let bookmarks = vec![Bookmark {
+            url: "https://b.example/two".into(),
+            title: "Beta Bookmark".into(),
+        }];
+        assert!(address_suggestions(&history, &bookmarks, "   ").is_empty());
+        let hits = address_suggestions(&history, &bookmarks, "example");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].url, "https://b.example/two");
+        assert_eq!(hits[0].source, "bookmark");
+        assert_eq!(hits[1].url, "https://a.example/one");
+        assert_eq!(hits[1].source, "history");
+        let one = address_suggestions(&history, &bookmarks, "alpha");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].title, "Alpha again");
+        assert!(address_suggestions(&history, &bookmarks, "zzz").is_empty());
     }
 
     #[test]

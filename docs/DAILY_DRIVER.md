@@ -376,6 +376,40 @@ frames=1035 … title="Red Page" url=http://127.0.0.1:8789/red.html present=253 
 
 **CI / 发布（`v1.3.2`）**：`release.yml` 的 `build-linux-shell-launch` job 在 run `52984885609` 成功构建 Linux `shell-launch`（`human-shell-x86_64-unknown-linux-gnu.tar.gz` 50781483 B，SHA256 `d392e120…`）；要点：servo 克隆必须放在 human-shell 工作区之外（`$RUNNER_TEMP/servo-build`），否则 cargo 会把 `servo/components/servo` 当作本仓 workspace 成员、继承 human-shell 根 manifest 的 `[workspace.package]`（无 `rust-version`）而 manifest 解析失败（首次 run `52982734327` 即此原因，WSL 本地以嵌套/非嵌套克隆复现确认）；`shell-launch.exe`（188578304 B，SHA256 `C12C5B72…ACAB4`）经 API 上传到 `v1.3.2` Release（asset id 978712937，下载 HTTP 206 `MZ`）。
 
+## 4.10 地址栏补全 / 页面缩放 / 另存页面 + fork 0008/0009/0010 + win-input 加固（2027-01-01）
+
+### 4.10.1 `shell-launch` 新功能（item 1）
+
+- **地址栏自动补全**：`AddressSuggestion { url, title, source }` + `address_suggestions(history, bookmarks, query)`：query 为空返回空；书签倒序优先、再历史倒序；按 URL 去重；跳过 `about:blank`；最多 8 条。`Ctrl+L` 打开后 `panel_selected = usize::MAX` 表示「未选中」；`↑`/`↓` 循环选择（从 0 / len-1 起），Backspace/字符输入重置为未选中；Enter 有选中建议时导航并记 `address select url=… source=history|bookmark index=…`，否则保持 `address submit raw="…"` 原行为。顶栏 `ADDR: <query>` 下绘制建议列表（行高 18×scale，选中高亮）。
+- **页面缩放**：`zoom_focused(factor)` / `zoom_reset()` 调原生 `WebView::set_page_zoom`，clamp 0.5–2.5，仅作用于焦点窗格；`Ctrl+=` ×1.1、`Ctrl+-` ÷1.1、`Ctrl+0` 复位；命令面板新增 `cmd:zoom-in` / `cmd:zoom-out` / `cmd:zoom-reset`（17 → 21 命令）。日志 `zoom factor=1.10 pane=1` / `zoom factor=0.91 pane=1` / `zoom factor=1.00 pane=1`。
+- **另存页面**：`Ctrl+S`（`cmd:save-page`）对焦点窗格 `eval_js("document.documentElement ? document.documentElement.outerHTML : ''", 1500)`，写到 `--workspace` 所在目录（无 workspace 时当前目录）的 `page-<ms>.html`；日志 `page saved path=… bytes=…` / `page save skipped empty` / `page save failed …`。只保存 HTML 文本，不含子资源。
+- **测试**：`cargo test --offline --bin shell-launch` → **6 passed**（新增 `address_suggestions_priority_and_dedupe`）；`regression.sh` 新增缩放/另存/地址栏建议步骤与断言（主运行 `--seconds 62 → 78`，否则新增步骤把 Ctrl+G 图谱搜索挤出运行窗口），WSL2 普通与 MCP 两模式 `LAUNCH_REGRESSION_EXIT=0`（`PASS: zoom factor=1.10/0.91/1.00`、`PASS(re): page saved path=.* bytes=[1-9][0-9]*`、`PASS(re): address select url=http://127.0.0.1:…/red.html source=history index=0`）。
+
+### 4.10.2 稳定性第二阶段：fork `0008`（消息循环按存活堆 + 8 MiB 回收）
+
+- `ScriptThread::handle_messages` 在 documents GC checkpoint 之后、渲染更新之前：读 `JSGC_BYTES`，`gc_threshold = LAST_GC_LIVE_BYTES + 8 MiB`（下限 8 MiB），超过则 `JS_GC(cx, GCReason::API)` 并把 GC 后 `JSGC_BYTES` 写回 thread-local `LAST_GC_LIVE_BYTES`。0007 只在管线退出时回收；0008 覆盖长时存活单页（不导航、持续分配）。
+- **WSL A/B（`servoshell.pre-0010` = 0007 vs `servoshell` = 0008+0009+0010，`--headless` 60 s，1 s 采 `/proc/<pid>/status`）**：
+  - DOM+字符串分配页（每 50 ms 400 ×（1 KiB 字符串 + 对象 + 游离 `<div>`））：0007 峰值 385.6 MB、55 s 时 378 MB 仍在爬升；0008 峰值 364.8 MB、55 s 时 331.7 MB（锯齿 331–365 MB 有界）。
+  - 纯 JS 垃圾页（每 50 ms 1500 × 1 KiB 字符串+对象，90 s）：两者都稳定在 ~440–470 MB（0007 峰值 468.7 MB / 0008 468.1 MB）——纯 JS 堆本来就由 SpiderMonkey 自己的 ~37 MiB 阈值兜住，RSS 主体是渲染/布局基线，0008 在这类页面不改变平台期。
+- **Windows 长时无输入注入观测（新 `shell-launch.exe`，含 0008+0009+0010 + item 1；`--frames 5 --seconds 300`，同一分配页，每 1 s 采 `WorkingSet64`/`PrivateMemorySize64`）**：297 个采样，锯齿在 **222.4–291.7 MB**（峰值 291.7 MB，末次 287.2 MB @ t=296 s），5 分钟无单调增长，页面跑了 4782 tick（约 2 GB 垃圾）、`frames=221860 present=22191 exit=0`。
+- **导航探针回归**：`servo-bridge` 重建含 0008–0010 后重跑 `PROBE_N=1500` 导航（见 `servo-core/gate3/探针清单.md`）。
+
+### 4.10.3 `win-input-test.ps1` 确定性加固（item 3）
+
+- 新增 P/Invoke：`SetWindowPos`、`BringWindowToTop`、`GetForegroundWindow`、`GetWindowThreadProcessId`、`GetCurrentThreadId`、`AttachThreadInput`、`LoadKeyboardLayout`、`PostMessage`。
+- `FocusWindow`：`ShowWindow` + `BringWindowToTop` + `AttachThreadInput` + `SetForegroundWindow` + `SetWindowPos(HWND_TOPMOST, SWP_NOMOVE|SWP_NOSIZE)`，返回 `GetForegroundWindow() -eq $w`。
+- `EnsureFocus <step>`：每个输入步骤前校验前台窗口是否就是被测窗口，否则最多重试 5 次 `FocusWindow`，仍失败 `AbortRun`（打印 `ABORT focus lost at step: …`，杀进程，退出码 2）——**绝不把按键/鼠标事件发给别的窗口**。
+- 窗口固定几何：`SetWindowPos($h, -1, 40, 40, 800, 600, SWP_SHOWWINDOW)`（物理像素 800×600）。
+- 地址栏键入前 `LoadKeyboardLayout('00000409', 1)` + `PostMessage($h, WM_INPUTLANGCHANGEREQUEST, 0, hkl)` 切 en-US 布局，并 `ImmAssociateContext($h, 0)` 解除中文 IME 关联（Servo 打开地址栏会 `set_ime_allowed(true)` 重新关联系统输入法）。
+- 结尾日志断言 20 项（`ime control`、`ime cursor`、`clipboard set/get`、`context menu open`、`page title="Red Pane"`、`address submit`、`select submit`、`color picker submit`、`file picker submit`、`dialog open`×3、`tooltip show`、`bookmarks open`、`history open`、`tab new/switch/closed`、`page title="Blue Pane"`），缺失 `ASSERT_FAIL missing: …` 退出 1，全部通过 `ASSERT_OK checks=20` 退出 0。
+- 运行前提：桌面可交互、不要切走窗口/锁屏；本轮只做了语法校验（`PS_SYNTAX_OK`），完整跑一次需要用户在桌面旁（见 `CHANGELOG.md` 未验证项）。
+
+### 4.10.4 fork `0009` / `0010` + #1 可执行清单（item 4）
+
+- **`0009` Additional Windowing Controls**：`Window.webidl` 新增 `Promise<undefined> maximize(); minimize(); restore(); setResizable(boolean resizable);`；`Bindings.conf` 的 `Window.realm` 列表登记 4 个方法（生成代码需要 `realm: &mut CurrentRealm` 参数）；`window.rs` 新增 `reject_windowing_control`（`Promise::new_in_realm` + `reject_error(Error::InvalidState(None))`，Servo 无已安装 web app 作用域，按规范一律拒绝）。`window-management/additional-windowing-controls.tentative.https.html` **5/5 子测试通过**，`window-management/` **5/5 as expected**（原 4/5）。
+- **`0010` Beacon keep-alive 配额累计**：`CoreResourceManager::fetch` 在 `spawn_task` 之前同步登记 `InFlightKeepAliveRecord`（`request.keep_alive && request.is_subresource_request()`，`res_init_.is_none()`），`fetch/methods.rs` 只保留 fetch 结束时的移除；修复 `sendBeacon()` 连续同步调用时后一条看不到前一条在途记录的竞态。`beacon/beacon-basic.https.window.html` **25/25 子测试通过**，`beacon/` **17/17 as expected**（原 16/17）。
+- **`wpt-actionable.md`**：把 #1 拆成「判据 / 已落地补丁（0004–0010）/ A 类可 fork 小 bug（P1 `installedapp/*`、`postMessage_CryptoKey_insecure`；P2 trusted-types CSP 等）/ B 类上游大改 / C 类媒体栈不可做 / 执行流程」。
+
 ## 5. 风险
 
 - **渲染接线**：§4.8 起多窗格为**单一共享 GL 上下文 + 每窗格 RGBA8 FBO 纹理**，`GpuPresenter` 直接 `glBlitFramebuffer` 合成到窗口 widget surface（UI 叠加层为透明纹理 + GLSL 着色器混合），不再逐窗格回读/CPU 拼接/整幅上传；每窗格仍各自持有 Servo 进程内渲染线程与 WebView，窗格数增长时内存线性增加（恢复 3 窗格约 900MB+）；`connection()/adapter()` 返回 `None` 使 WebGL external image 不可用；统计仍每帧回读窗口帧缓冲（`composite`/`present` 日志与回归断言依赖）。Dock 仍用 `WindowPresenter`（CPU 360×120 画布）。

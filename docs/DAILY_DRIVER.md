@@ -432,6 +432,28 @@ frames=1035 … title="Red Page" url=http://127.0.0.1:8789/red.html present=253 
 
 - **发布**：`human-shell` tag `v1.3.5`（`6bbaa5c`）`release.yml` run `53093589105` **success**：`human-shell-x86_64-unknown-linux-gnu.tar.gz` 50782943 B（SHA256 `2d913589…6ef64`）、`human-shell-x86_64-pc-windows-msvc.zip` 489946 B（SHA256 `3b912938…80241`）、`SHA256SUMS.txt` 215 B；经 API 上传 `shell-launch.exe` 188619264 B（SHA256 `17650ab9…30f7`，asset id `982038268`），Release id `506162670`，notes `C:/tmp/rel-hs-135.md`。
 
+## 4.12 下载 / 标签页持久化 / 历史删除 / 书签改名 + WebCryptoAPI 全量复测（2027-01-01，用户「按推荐来 一次性做完」）
+
+### 4.12.1 `shell-launch` 日常驾驶第二批
+
+- **下载（`<a download>` / `<area download>`）**：Servo 0.9.0 没有下载管线（`components/servo` 无 download 回调、`EmbedderMsg` 无 Download 变体、script 不处理 `download` 属性、net 不处理 `Content-Disposition: attachment`），因此在 `shell-launch` 侧用 `UserContentManager` 给每个 `WebView` 注入 `DOWNLOAD_HOOK_JS`：
+  - 捕获阶段监听 `click`，命中 `a[download],area[download]` 时 `preventDefault()`（不阻止冒泡，页面自己的 click 处理照常），取 `href` 按 `document.baseURI || location.href` 解析为绝对 URL；
+  - 页面内 `fetch(url, {credentials:'include'})` 取字节（`data:`/`blob:`/同源/带 CORS 的跨源，上限 2 MiB），base64 后 `window.alert("\u0001SLDL:" + JSON.stringify({name, mime, url, b64}))` 回传；失败时发 `{name, url, error}`；
+  - `LaunchDelegate::show_embedder_control` 的 `SimpleDialog` 分支识别 `DOWNLOAD_SENTINEL`（`"\u{1}SLDL:"`）后把 `(id, dialog, message)` 放进 `PaneControls.downloads`（不写 `dialog control` 日志、不弹对话框），`poll_controls` 取走后 `handle_download()` 写盘并 `dialog.dismiss()`；
+  - `handle_download()`：base64 解码；失败/为空时回退 embedder 侧 `http_get()`（仅 `http://`，HTTP/1.0 + `Connection: close`）；文件名 `download_file_name()`（`download` 属性清洗 `/\\:*?"<>|` 与控制字符、截 120 字符 → URL 末段 → `download.bin`），已存在加 `<ms>-` 前缀；日志 `download saved path=… bytes=… name="…" mime="…" pane=…`，失败 `download failed pane=… url=… reason=…`。
+  - **限制**：`Content-Disposition: attachment` 响应仍被当普通文档渲染（引擎无下载管线）；单文件 ≤ 2 MiB；无进度/取消 UI。
+- **标签页会话持久化**：`tabs_path = <workspace>.tabs.json`；`load_tabs()` 在 `App::new` 读回 `{version, active, tabs:[{title, focused, urls:[{pane, url}]}]}`（日志 `tabs loaded path=… tabs=N active=K`）；`init_servo` 若 `tabs_restored` 非空则用它替代初始单标签（`tabs restored path=… tabs=N active=K`，活动标签的 `urls`/`focused` 按当前窗格覆盖，其余标签保留快照），否则照旧 `tab init index=1/1 …`；`finish()` 调 `save_tabs()`（先 `save_current_tab()`）写盘并记 `tabs saved path=… tabs=N active=K`。
+- **历史删除 / 书签改名**：`InputMode::History` 增加 `Delete`（`history remove url=… count=…` + `save_history()`）；`InputMode::Bookmarks` 的 `Delete` 后补 `save_bookmarks()`，新增 `F2` 进入改名（`bookmark_edit: Option<(usize, String)>`，Enter 提交 `bookmark rename url=… title="…"` + `save_bookmarks()`，Esc `bookmark rename cancel`，`refresh_title` 显示 `书签改名: <buf>`）。
+- **单测**：新增 `download_helpers_parse_and_names`（`base64_decode` 三种输入、`DownloadRequest::parse` 哨兵与普通 alert、`sanitize_file_name`、`download_file_name` 属性/URL 末段/回退），`cargo test --offline --bin shell-launch` **8 passed**；`cargo fmt -- --check` 0 差异。
+- **回归**：fixture 增加 `<a id="dl" download="report.txt" href="download.txt">` 与 `download.txt`（`download-payload`），点击 (34,432) 后断言 `download saved path=… bytes=16 name="report.txt" mime="text/plain" pane=1` 且落盘内容为 `download-payload`；书签面板 `F2` + 键入 `x` + Enter（`bookmark rename open/rename url=…/index.html title="Shell Launch Regressionx"`）+ `Delete`（`bookmark remove … count=1`）；历史面板 Down + `Delete`（`history remove url=…/(index|red|blue).html count=…`）；`tabs saved path=`、重启 `tabs restored path=`。主运行 `--seconds 78 → 96`；WSL2 普通（含图谱）+ MCP 两模式 `LAUNCH_REGRESSION_EXIT=0`。
+- **Windows**：`shell-launch.exe` 重编（188687360 B，SHA256 `9357bc9eb42dd60619f8f2f47ffe1c8780b54ba57549551f3ae750fa30093a4a`）；无输入注入冒烟：页面脚本 `d.click()` 触发 `<a download href="data:text/plain,hello-win-download">` → `download saved path=C:/tmp\w.txt bytes=18 name="w.txt" mime="text/plain" pane=1`、`tabs saved path=…`、`frames=1880 … exit=0`；同 workspace 再启动 → `tabs loaded`/`tabs restored … tabs=1 active=0`、`frames=1220 … exit=0`。
+
+### 4.12.2 `WebCryptoAPI/` 全量复测（无需补丁）
+
+- 上一轮把 `trusted-types` P2 结案时发现当前 fork 构建已暴露 `crypto.subtle`；本轮把 `WebCryptoAPI/` 全目录（340 个测试，含 `generateKey`/`modern-algos`/`derive_bits_keys`/`import_export`/`secure-curves`/`serialization`/`sign_verify`/`encrypt_decrypt`/`wrapKey_unwrapKey` 的 window/worker 变体）用当前 16 补丁链 servoshell 复跑：**`Ran 340 tests finished in 226.4 seconds. • 340 ran as expected.`（`EXIT=0`，`/root/g3/wpt-cand-webcrypto-all.log`）** —— js-misc 批次里的 WebCryptoAPI 失败全部来自当时未暴露 `crypto.subtle` 的旧二进制，无需 fork 补丁；`servo-core` `gate3/wpt-results.md`（新增 `cand-webcrypto-all` 行、更正 WebCryptoAPI 归因）、`gate3/wpt-actionable.md` §3、`CHANGELOG.md` 已更新（提交 `2754d72`）。
+
+- **发布**：`human-shell` tag `v1.3.6`（`abb3d1c`）`release.yml` run `53096911939` **success**，Release id `506184308`：`human-shell-x86_64-unknown-linux-gnu.tar.gz` 50803515 B（SHA256 `d249134b…94e`）、`human-shell-x86_64-pc-windows-msvc.zip` 489945 B（SHA256 `7cf4676f…1de`）、`SHA256SUMS.txt` 215 B（SHA256 `5b08f742…53c`）、`shell-launch.exe` 188687360 B（SHA256 `9357bc9e…3a4a`，asset id `982170917`），notes `C:/tmp/rel-hs-136.md`。
+
 ## 5. 风险
 
 - **渲染接线**：§4.8 起多窗格为**单一共享 GL 上下文 + 每窗格 RGBA8 FBO 纹理**，`GpuPresenter` 直接 `glBlitFramebuffer` 合成到窗口 widget surface（UI 叠加层为透明纹理 + GLSL 着色器混合），不再逐窗格回读/CPU 拼接/整幅上传；每窗格仍各自持有 Servo 进程内渲染线程与 WebView，窗格数增长时内存线性增加（恢复 3 窗格约 900MB+）；`connection()/adapter()` 返回 `None` 使 WebGL external image 不可用；统计仍每帧回读窗口帧缓冲（`composite`/`present` 日志与回归断言依赖）。Dock 仍用 `WindowPresenter`（CPU 360×120 画布）。

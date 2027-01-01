@@ -109,7 +109,7 @@ jobs:
           set -e
           export SHELL_LAUNCH_BIN="$PWD/tools/shell-launch/target/debug/shell-launch"
           cd tools/shell-launch
-          ./regression.sh
+          bash regression.sh
 
       - name: upload regression logs
         if: always()
@@ -194,8 +194,9 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: |
           set -e
+          # cargo-llvm-cov 不透传 cargo 的 --config，这里把 servo 的 path patch 直接追加到独立 workspace 的 manifest
+          printf '\n[patch.crates-io]\nservo = { path = "%s" }\n' "$RUNNER_TEMP/servo-build/servo/components/servo" >> tools/shell-launch/Cargo.toml
           cargo llvm-cov --manifest-path tools/shell-launch/Cargo.toml --bin shell-launch \
-            --config "patch.crates-io.servo.path='$RUNNER_TEMP/servo-build/servo/components/servo'" \
             --lcov --output-path lcov-shell-launch.info \
             --fail-under-lines "$SHELL_LAUNCH_MIN_LINES"
 

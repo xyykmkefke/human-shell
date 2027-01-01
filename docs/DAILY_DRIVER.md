@@ -402,7 +402,8 @@ frames=1035 … title="Red Page" url=http://127.0.0.1:8789/red.html present=253 
 - 窗口固定几何：`SetWindowPos($h, -1, 40, 40, 800, 600, SWP_SHOWWINDOW)`（物理像素 800×600）。
 - 地址栏键入前 `LoadKeyboardLayout('00000409', 1)` + `PostMessage($h, WM_INPUTLANGCHANGEREQUEST, 0, hkl)` 切 en-US 布局，并 `ImmAssociateContext($h, 0)` 解除中文 IME 关联（Servo 打开地址栏会 `set_ime_allowed(true)` 重新关联系统输入法）。
 - 结尾日志断言 20 项（`ime control`、`ime cursor`、`clipboard set/get`、`context menu open`、`page title="Red Pane"`、`address submit`、`select submit`、`color picker submit`、`file picker submit`、`dialog open`×3、`tooltip show`、`bookmarks open`、`history open`、`tab new/switch/closed`、`page title="Blue Pane"`），缺失 `ASSERT_FAIL missing: …` 退出 1，全部通过 `ASSERT_OK checks=20` 退出 0。
-- 运行前提：桌面可交互、不要切走窗口/锁屏；本轮只做了语法校验（`PS_SYNTAX_OK`），完整跑一次需要用户在桌面旁（见 `CHANGELOG.md` 未验证项）。
+- **窗口发现修正**：实跑发现 `Process.MainWindowHandle` 会取到 winit 的隐藏事件目标窗口（class `Winit Thread Event Target`，RECT 0,0,15,15），`SetWindowPos`/`SetForegroundWindow` 和输入全作用在这个空窗口上（应用日志停在页面加载后的 5 帧）；新增 `Native.FindAppWindow(pid)`（`EnumWindows` + PID + `IsWindowVisible` + 尺寸 ≥200×150 + class 不含 `Event Target`），`AbortRun` 打印前台窗口 class/title 与 `app_exited`。
+- **实跑结果**：一次全流程跑完（19 个 STEP 全执行，`frames=729 … exit=0`，`ASSERT_FAIL missing: navigate red, navigate blue`——断言字符串误写为 WSL 回归页的 `Red Pane`/`Blue Pane`，win-input 页面实际是 `Red Page`/`Blue Page`，已修正）；另一次跑到 tabs 步骤时应用被关闭，`EnsureFocus` 在 `ctrl+q` 步骤检测到前台已变成 `Chrome_WidgetWin_1`（Capy 窗口）且 `app_exited=True` → `ABORT focus lost at step: ctrl+q` 退出 2，没有把 Ctrl+Q 发给其他窗口（守卫按设计生效）。因桌面活动干扰，尚未取得干净的 `ASSERT_OK checks=20` 记录。
 
 ### 4.10.4 fork `0009` / `0010` + #1 可执行清单（item 4）
 

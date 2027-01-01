@@ -399,6 +399,10 @@ if [ -n "${SHELL_LAUNCH_BG_CLI:-}" ]; then
   sleep 1.6
 fi
 
+# 末尾放大当前窗格（Ctrl+= → 1.10）：退出时随工作区持久化，重启后断言缩放恢复
+xdotool key ctrl+equal
+sleep 0.3
+
 wait "$APP_PID"
 APP_EXIT=$?
 
@@ -487,6 +491,13 @@ check "zoom factor=1.10 pane=1"
 check "zoom factor=0.91 pane=1"
 check_re 'zoom factor=1\.00 pane=1'
 check_re 'page saved path=.* bytes=[1-9][0-9]*'
+SAVED_PAGE="$(grep -o 'page saved path=[^ ]*' "$LOG" | head -1 | cut -d= -f2)"
+if [ -n "$SAVED_PAGE" ] && [ -f "$SAVED_PAGE" ] && grep -qF "href=\"http://127.0.0.1:$PORT/red.html\"" "$SAVED_PAGE" && grep -qF 'src="data:image/gif' "$SAVED_PAGE" && ! grep -qF 'href="red.html"' "$SAVED_PAGE"; then
+  echo "PASS: saved page absolute urls"
+else
+  echo "FAIL: saved page absolute urls (path='$SAVED_PAGE')"
+  FAIL=1
+fi
 check_re 'address select url=http://127\.0\.0\.1:[0-9]+/red\.html source=history index=0'
 check 'find query="needle-item" count=3 index=0'
 check 'find query="needle-item" count=3 index=1'
@@ -559,6 +570,7 @@ check2 "view created pane=2"
 check2 "composite views=2 panes=2 composited=2"
 check2 "present frames=1 size=800x600 canvas=800x600"
 check2 "[shell-launch] frames="
+check2 "zoom restored factor=1.10 pane=1"
 
 SAVED="$(grep -o 'workspace saved path=[^ ]* panes=[0-9]* focused=[0-9]*' "$LOG" | head -1)"
 RESTORED="$(grep -o 'workspace restored path=[^ ]* panes=[0-9]* focused=[0-9]*' "$LOG2" | head -1)"
@@ -568,6 +580,14 @@ if [ -n "$SAVED_STATE" ] && [ "$SAVED_STATE" = "$RESTORED_STATE" ]; then
   echo "PASS: workspace roundtrip ($SAVED_STATE)"
 else
   echo "FAIL: workspace roundtrip saved='$SAVED_STATE' restored='$RESTORED_STATE'"
+  FAIL=1
+fi
+
+if grep -qF '"zoom":1.1' "$WS"; then
+  echo "PASS: workspace zoom persisted"
+else
+  echo "FAIL: workspace zoom persisted ($(grep -o '"zoom":[0-9.]*' "$WS" | tr '
+' ' '))"
   FAIL=1
 fi
 

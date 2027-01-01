@@ -175,7 +175,11 @@ fn normalize_url(raw: &str) -> Option<Url> {
     if t.is_empty() {
         return None;
     }
-    let candidate = if t.contains("://") || t.starts_with("about:") || t.starts_with("data:") {
+    let candidate = if t.contains("://")
+        || t.starts_with("about:")
+        || t.starts_with("data:")
+        || t.starts_with("file:")
+    {
         t.to_string()
     } else if t.starts_with("localhost") || t.starts_with("127.0.0.1") {
         format!("http://{t}")
@@ -716,6 +720,36 @@ struct PaneView {
     webview: WebView,
     zoom: f32,
 }
+
+const SAVE_PAGE_JS: &str = r#"
+(() => {
+  const root = document.documentElement;
+  if (!root) return '';
+  const clone = root.cloneNode(true);
+  const base = document.baseURI || location.href;
+  const abs = (v) => { try { return new URL(v, base).href; } catch (e) { return v; } };
+  const skip = /^(data:|blob:|javascript:|about:|mailto:|tel:|#)/i;
+  const fix = (el, attr) => {
+    const v = el.getAttribute(attr);
+    if (v && !skip.test(v.trim())) el.setAttribute(attr, abs(v.trim()));
+  };
+  const pairs = [['a','href'],['area','href'],['link','href'],['img','src'],['script','src'],['iframe','src'],['frame','src'],['embed','src'],['source','src'],['track','src'],['video','src'],['audio','src'],['video','poster'],['form','action'],['input','formaction'],['button','formaction'],['object','data'],['use','href']];
+  for (const [tag, attr] of pairs) {
+    for (const el of clone.querySelectorAll(tag + '[' + attr + ']')) fix(el, attr);
+  }
+  for (const el of clone.querySelectorAll('[srcset]')) {
+    const parts = (el.getAttribute('srcset') || '').split(',').map((part) => {
+      const t = part.trim();
+      if (!t) return t;
+      const sp = t.search(/\s/);
+      if (sp < 0) return abs(t);
+      return abs(t.slice(0, sp)) + t.slice(sp);
+    });
+    el.setAttribute('srcset', parts.join(', '));
+  }
+  return '<!DOCTYPE html>\n' + clone.outerHTML;
+})()
+"#;
 
 fn eval_js(
     webview: &WebView,
@@ -1922,6 +1956,18 @@ fn address_suggestions(
         return out;
     }
     let mut seen: Vec<String> = Vec::new();
+    if q.starts_with("about:") || q.starts_with("file:") || q.starts_with("data:") {
+        let typed = query.trim();
+        let normalized = normalize_url(typed)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| typed.to_string());
+        seen.push(normalized.clone());
+        out.push(AddressSuggestion {
+            url: normalized,
+            title: "直接打开".to_string(),
+            source: "typed",
+        });
+    }
     let mut push = |url: &str, title: &str, source: &'static str| {
         if url.is_empty() || url == "about:blank" || seen.iter().any(|u| u == url) {
             return;
@@ -2411,16 +2457,30 @@ impl App {
             .delegate(delegate.clone())
             .clipboard_delegate(self.clipboard.clone())
             .build();
+        let zoom = self
+            .session
+            .panes
+            .iter()
+            .find(|p| p.pane == pane)
+            .map(|p| p.zoom)
+            .unwrap_or(1.0)
+            .clamp(0.5, 2.5);
+        if (zoom - 1.0).abs() > 0.005 {
+            webview.set_page_zoom(zoom);
+        }
         log(&format!(
             "view created pane={} url={} size={}x{}",
             pane.0, url, width, height
         ));
+        if (zoom - 1.0).abs() > 0.005 {
+            log(&format!("zoom restored factor={zoom:.2} pane={}", pane.0));
+        }
         self.views.push(PaneView {
             pane,
             context,
             delegate,
             webview,
-            zoom: 1.0,
+            zoom,
         });
         if self.session.compositor.surface(pane).is_none() {
             let _ = self
@@ -2643,6 +2703,9 @@ impl App {
         view.zoom = next;
         view.webview.set_page_zoom(next);
         log(&format!("zoom factor={next:.2} pane={}", focused.0));
+        if let Some(ps) = self.session.panes.iter_mut().find(|p| p.pane == focused) {
+            ps.zoom = next;
+        }
         self.ui_dirty = true;
     }
 
@@ -2654,6 +2717,9 @@ impl App {
         view.zoom = 1.0;
         view.webview.set_page_zoom(1.0);
         log(&format!("zoom factor=1.00 pane={}", focused.0));
+        if let Some(ps) = self.session.panes.iter_mut().find(|p| p.pane == focused) {
+            ps.zoom = 1.0;
+        }
         self.ui_dirty = true;
     }
 
@@ -2665,13 +2731,7 @@ impl App {
         let Some(view) = self.views.iter().find(|v| v.pane == focused) else {
             return;
         };
-        let html = eval_js(
-            &view.webview,
-            servo,
-            "document.documentElement ? document.documentElement.outerHTML : ''",
-            1500,
-        )
-        .unwrap_or_default();
+        let html = eval_js(&view.webview, servo, SAVE_PAGE_JS, 1500).unwrap_or_default();
         if html.is_empty() {
             log("page save skipped empty");
             return;
@@ -3394,17 +3454,29 @@ impl App {
             if !view.delegate.complete.get() {
                 return;
             }
-            let title = view.webview.page_title().unwrap_or_default();
-            if title.is_empty() {
-                return;
-            }
-            let text = eval_js(
+            let raw = eval_js(
                 &view.webview,
                 servo,
-                "document.body ? document.body.innerText.slice(0, 4000) : ''",
+                "JSON.stringify({title: document.title || '', text: document.body ? document.body.innerText.slice(0, 4000) : ''})",
                 600,
             )
             .unwrap_or_default();
+            let Ok(snapshot) = serde_json::from_str::<Value>(&raw) else {
+                return;
+            };
+            let title = snapshot
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if title.is_empty() {
+                return;
+            }
+            let text = snapshot
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             (title, text)
         };
         let Some(node_id) = self.graph_spool.as_ref().map(|w| w.next_node_id()) else {
@@ -6921,6 +6993,24 @@ mod tests {
     }
 
     #[test]
+    fn address_suggestions_typed_schemes() {
+        let history = vec![HistoryEntry {
+            url: "https://a.example/one".into(),
+            title: "Alpha".into(),
+        }];
+        let bookmarks: Vec<Bookmark> = Vec::new();
+        let about = address_suggestions(&history, &bookmarks, "about:blank");
+        assert_eq!(about.len(), 1);
+        assert_eq!(about[0].source, "typed");
+        assert_eq!(about[0].url, "about:blank");
+        let file = address_suggestions(&history, &bookmarks, " file:///C:/tmp/a.html ");
+        assert_eq!(file.len(), 1);
+        assert_eq!(file[0].source, "typed");
+        assert_eq!(file[0].url, "file:///C:/tmp/a.html");
+        assert!(address_suggestions(&history, &bookmarks, "red").is_empty());
+    }
+
+    #[test]
     fn normalize_url_rules() {
         assert_eq!(
             normalize_url("example.com").unwrap().as_str(),
@@ -6933,6 +7023,18 @@ mod tests {
         assert_eq!(
             normalize_url("https://example.com/a").unwrap().as_str(),
             "https://example.com/a"
+        );
+        assert_eq!(
+            normalize_url("about:blank").unwrap().as_str(),
+            "about:blank"
+        );
+        assert_eq!(
+            normalize_url("file:///C:/tmp/a.html").unwrap().as_str(),
+            "file:///C:/tmp/a.html"
+        );
+        assert_eq!(
+            normalize_url("file:/C:/tmp/a.html").unwrap().as_str(),
+            "file:///C:/tmp/a.html"
         );
         assert!(normalize_url("   ").is_none());
     }

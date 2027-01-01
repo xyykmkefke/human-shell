@@ -232,13 +232,14 @@ impl Keymap {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PaneSession {
     pub pane: PaneId,
     pub session_id: String,
     pub url: String,
     pub title: String,
     pub owner: String,
+    pub zoom: f32,
 }
 
 pub struct ShellSession {
@@ -275,6 +276,7 @@ impl ShellSession {
                 url: String::new(),
                 title: "起始页".into(),
                 owner: "human".into(),
+                zoom: 1.0,
             }],
             palette_open: false,
             find_open: false,
@@ -295,6 +297,7 @@ impl ShellSession {
                     "url": p.url,
                     "title": p.title,
                     "owner": p.owner,
+                    "zoom": p.zoom,
                 })
             })
             .collect();
@@ -331,6 +334,12 @@ impl ShellSession {
                                     .and_then(|o| o.as_str())
                                     .unwrap_or("human")
                                     .to_string(),
+                                zoom: p
+                                    .get("zoom")
+                                    .and_then(|z| z.as_f64())
+                                    .map(|z| z as f32)
+                                    .unwrap_or(1.0)
+                                    .clamp(0.5, 2.5),
                             })
                         })
                         .collect()
@@ -364,6 +373,7 @@ impl ShellSession {
                     url: String::new(),
                     title: "恢复窗格".into(),
                     owner: "human".into(),
+                    zoom: 1.0,
                 });
                 added.push(sid);
             }
@@ -411,6 +421,7 @@ impl ShellSession {
                     url: String::new(),
                     title: "新窗格".into(),
                     owner: "human".into(),
+                    zoom: 1.0,
                 });
                 true
             }
@@ -526,6 +537,7 @@ impl ShellSession {
             url: url.to_string(),
             title: title.to_string(),
             owner: owner.to_string(),
+            zoom: 1.0,
         });
         pane
     }
@@ -566,6 +578,7 @@ impl ShellSession {
             url: String::new(),
             title: selection.to_string(),
             owner: format!("agent:{agent_id}"),
+            zoom: 1.0,
         });
         task
     }
@@ -885,5 +898,23 @@ mod tests {
         s.focus(task.pane);
         assert!(s.apply_action(Action::ClosePane));
         assert_eq!(s.compositor.active_count(), 0);
+    }
+
+    #[test]
+    fn shell_session_workspace_zoom_roundtrip() {
+        let mut s = ShellSession::new(Rect::new(0.0, 0.0, 1000.0, 800.0));
+        s.panes[0].zoom = 1.25;
+        let json = s.save_workspace();
+        assert!(json.contains("\"zoom\":1.25"));
+        let mut restored = ShellSession::new(Rect::new(0.0, 0.0, 1000.0, 800.0));
+        assert!(restored.load_workspace(&json));
+        assert_eq!(restored.panes[0].zoom, 1.25);
+        // 旧版 workspace（无 zoom 字段）按 1.0 恢复，越界值被夹紧
+        let legacy = r#"{"version":1,"tiling":{"root":{"Leaf":1},"focused":1,"next_id":2},"panes":[{"pane":1,"session_id":"human-root","url":"https://a.example/","title":"A","owner":"human"}]}"#;
+        assert!(restored.load_workspace(legacy));
+        assert_eq!(restored.panes[0].zoom, 1.0);
+        let extreme = r#"{"version":1,"tiling":{"root":{"Leaf":1},"focused":1,"next_id":2},"panes":[{"pane":1,"session_id":"human-root","url":"","title":"","owner":"human","zoom":9.0}]}"#;
+        assert!(restored.load_workspace(extreme));
+        assert_eq!(restored.panes[0].zoom, 2.5);
     }
 }

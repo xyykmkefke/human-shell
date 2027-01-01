@@ -42,7 +42,7 @@ human-shell · 去标签化零拷贝原生桌面工作台与宿主外壳（项�
 
 ### Fixed
 
-- **长时稳定性（fork `0007`）**：Servo fork 补丁 `0007-gate3-script-gc-after-pipeline-exit.patch`（`ScriptThread::handle_exit_pipeline_msg` 收尾 `JSGC_BYTES > 8 MiB` → `JS_GC(cx, GCReason::API)`）修掉多次导航后 RSS 线性上涨（根因是 SpiderMonkey GC 触发过懒，GC 后存活堆仅 1.2–4.3 MiB）；`release.yml` 补丁链接入 `0007`（Linux `shell-launch` 资产随 tag 构建即含修复），Windows `shell-launch.exe` 用含 `0007` 的 fork 重建（188569600 B，SHA256 `16ab906ab1aedb2b50bcf50a2617a8ecf616902001ab0b731bfeec3896e09546`）；`servo-bridge` 新增 `SERVO_BRIDGE_HISTORY_MAX`。
+- **长时稳定性（fork `0007`）**：Servo fork 补丁 `0007-gate3-script-gc-after-pipeline-exit.patch`（`ScriptThread::handle_exit_pipeline_msg` 收尾 `JSGC_BYTES > 8 MiB` → `JS_GC(cx, GCReason::API)`）修掉多次导航后 RSS 线性上涨（根因是 SpiderMonkey GC 触发过懒，GC 后存活堆仅 1.2–4.3 MiB）；`release.yml` 补丁链接入 `0007`（Linux `shell-launch` 资产随 tag 构建即含修复），Windows `shell-launch.exe` 用含 `0007` 的 fork 重建（188569600 B，SHA256 `16ab906ab1aedb2b50bcf50a2617a8ecf616902001ab0b731bfeec3896e09546`）；`servo-bridge` 新增 `SERVO_BRIDGE_HISTORY_MAX`。；加长 soak（`SOAK_SECONDS=300`）：300.8 s / 190 轮 / 0 错误 / 18 节点稳定，`browserd-mcp` RSS 7336→6832 KB（max 7420 KB），`servo-bridge` RSS 300864→287164 KB（max 319432 KB，第 ~86 轮 GC 后回落 286.7 MB，随后 104 轮仅 +4.5 MB ≈43 KB/轮，修复前 ≈305 KB/轮）。
 
 ### CI
 
